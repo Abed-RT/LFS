@@ -1,351 +1,320 @@
 /**
  * @file main.c
- * @brief Main entry point for the filesystem application
- * @author Filesystem Project
+ * @brief Test/Demo program for LFS (Linux-like File System)
+ * @author Abed Alnkib
  * @date 2024
  */
 
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include "source/auth_layer.h"
-#include "source/fs_ops.h"
-#include "api/utils.h"
-#include "api/file_ops.h"
-#include "api/dir_ops.h"
-#include "api/permission_ops.h"
-#include "api/user_ops.h"
-#include "api/system_ops.h"
+#include "source/lfs_api.h"
+#include "source/fs_node.h"
 
-/**
- * @brief Main function - Entry point of the program
- * 
- * Handles user login, filesystem initialization, and main menu loop.
- * 
- * @return 0 on success, 1 on failure
- */
-int main(void) {
-    char user[32], pass[32];
-    char choice[10];
-    char name[32];
-    char data[256];
-    char buf[512];
-
+void print_separator(void) {
     printf("========================================\n");
-    printf("  Simple Filesystem - Interactive Mode\n");
-    printf("========================================\n\n");
+}
 
-    /* Login */
-    if (read_line("Username: ", user, sizeof(user)) != 0) {
-        fprintf(stderr, "Error reading username\n");
-        return 1;
+void print_test(const char *test_name) {
+    printf("\n");
+    print_separator();
+    printf("TEST: %s\n", test_name);
+    print_separator();
+}
+
+void test_init(void) {
+    print_test("Filesystem Initialization");
+
+    if (init_fs() == 0) {
+        printf("✓ Filesystem initialized successfully\n");
+        printf("  Root directory created\n");
+        printf("  Current user: UID=%d, GID=%d\n", fs_current_uid, fs_current_gid);
+    } else {
+        printf("✗ Failed to initialize filesystem\n");
+    }
+}
+
+void test_directory_operations(void) {
+    print_test("Directory Operations");
+
+    /* Create directories */
+    printf("\n1. Creating directories...\n");
+    if (mkdir("/home", PERM_755) == 0) {
+        printf("   ✓ Created /home\n");
+    }
+    if (mkdir("/usr", PERM_755) == 0) {
+        printf("   ✓ Created /usr\n");
+    }
+    if (mkdir("/tmp", PERM_755) == 0) {
+        printf("   ✓ Created /tmp\n");
     }
 
-    if (read_line("Password: ", pass, sizeof(pass)) != 0) {
-        fprintf(stderr, "Error reading password\n");
-        return 1;
+    /* Change directory */
+    printf("\n2. Changing directory...\n");
+    if (chdir("/home") == 0) {
+        char cwd[256];
+        getcwd(cwd, sizeof(cwd));
+        printf("   ✓ Changed to: %s\n", cwd);
     }
 
-    /* Initialize authentication */
-    auth_init();
-    if (!auth_login(user, pass)) {
-        printf("\n✗ Login failed - invalid credentials\n");
-        return 1;
+    /* Create subdirectory */
+    if (mkdir("user", PERM_755) == 0) {
+        printf("   ✓ Created /home/user\n");
     }
 
-    printf("\n✓ Login successful!\n");
-    printf("Logged in as: %s (uid=%u, gid=%u)\n", user, auth_get_uid(), auth_get_gid());
+    chdir("/home/user");
+    char cwd[256];
+    getcwd(cwd, sizeof(cwd));
+    printf("   ✓ Current directory: %s\n", cwd);
+}
 
-    /* Initialize filesystem */
-    if (fs_init() != 0) {
-        printf("\n✗ Failed to initialize filesystem\n");
-        return 1;
+void test_file_operations(void) {
+    print_test("File Operations");
+
+    /* Create and write file */
+    printf("\n1. Creating and writing file...\n");
+    int fd = open("/home/user/test.txt", O_CREAT | O_WRONLY, PERM_644);
+    if (fd >= 0) {
+        const char *data = "Hello, World!\nThis is a test file.\n";
+        ssize_t written = write(fd, data, strlen(data));
+        printf("   ✓ Wrote %zd bytes to /home/user/test.txt\n", written);
+        close(fd);
     }
-    printf("✓ Filesystem initialized\n");
 
-    /* Main menu loop */
-    while (1) {
-        show_menu();
-        
-        if (fgets(choice, sizeof(choice), stdin) == NULL) {
-            break;
+    /* Read file */
+    printf("\n2. Reading file...\n");
+    fd = open("/home/user/test.txt", O_RDONLY, 0);
+    if (fd >= 0) {
+        char buf[256];
+        ssize_t nread = read(fd, buf, sizeof(buf) - 1);
+        if (nread > 0) {
+            buf[nread] = '\0';
+            printf("   ✓ Read %zd bytes:\n", nread);
+            printf("   ---\n");
+            printf("   %s", buf);
+            printf("   ---\n");
         }
+        close(fd);
+    }
 
-        int opt = atoi(choice);
-        
-        /* Add to history */
-        char cmd_name[50] = "";
-        switch(opt) {
-            case 1: strcpy(cmd_name, "ls"); break;
-            case 2: strcpy(cmd_name, "mkdir"); break;
-            case 3: strcpy(cmd_name, "touch"); break;
-            case 4: strcpy(cmd_name, "write"); break;
-            case 5: strcpy(cmd_name, "read"); break;
-            case 6: strcpy(cmd_name, "rm"); break;
-            case 7: strcpy(cmd_name, "cd"); break;
-            case 8: strcpy(cmd_name, "cd .."); break;
-            case 9: strcpy(cmd_name, "demo"); break;
-            case 10: strcpy(cmd_name, "pwd"); break;
-            case 11: strcpy(cmd_name, "ls -l"); break;
-            case 12: strcpy(cmd_name, "chmod"); break;
-            case 13: strcpy(cmd_name, "whoami"); break;
-            case 14: strcpy(cmd_name, "chown"); break;
-            case 15: strcpy(cmd_name, "cp"); break;
-            case 16: strcpy(cmd_name, "mv"); break;
-            case 18: strcpy(cmd_name, "du"); break;
-            case 19: strcpy(cmd_name, "stat"); break;
-            case 21: strcpy(cmd_name, "grep"); break;
-            case 22: strcpy(cmd_name, "cat"); break;
-            case 23: strcpy(cmd_name, "edit"); break;
-            case 24: strcpy(cmd_name, "count"); break;
-            case 30: strcpy(cmd_name, "adduser"); break;
-            case 31: strcpy(cmd_name, "deluser"); break;
-            case 32: strcpy(cmd_name, "users"); break;
-            case 36: strcpy(cmd_name, "sysinfo"); break;
-            case 37: strcpy(cmd_name, "clear"); break;
-            case 38: strcpy(cmd_name, "history"); break;
-            case 39: strcpy(cmd_name, "help"); break;
-            case 40: strcpy(cmd_name, "about"); break;
-            case 41: strcpy(cmd_name, "append"); break;
-            case 42: strcpy(cmd_name, "head"); break;
-            case 43: strcpy(cmd_name, "tail"); break;
-            case 44: strcpy(cmd_name, "wc"); break;
-            case 45: strcpy(cmd_name, "diff"); break;
-            case 46: strcpy(cmd_name, "concat"); break;
-        }
-        if (cmd_name[0]) add_to_history(cmd_name);
+    /* Test seek and rewind */
+    printf("\n3. Testing seek operations...\n");
+    fd = open("/home/user/test.txt", O_RDONLY, 0);
+    if (fd >= 0) {
+        seek(fd, 7, SEEK_SET);
+        char buf[10];
+        read(fd, buf, 5);
+        buf[5] = '\0';
+        printf("   ✓ Seek to offset 7, read: '%s'\n", buf);
 
-        switch (opt) {
-            case 0:
-                printf("\nExiting...\n");
-                return 0;
+        lfs_rewind(fd);
+        read(fd, buf, 5);
+        buf[5] = '\0';
+        printf("   ✓ After lfs_rewind, read: '%s'\n", buf);
+        close(fd);
+    }
+}
 
-            case 1: /* List directory */
-                printf("\n--- Directory Listing ---\n");
-                if (fs_ls() != 0) {
-                    printf("✗ Failed to list directory\n");
-                }
-                break;
+void test_stat(void) {
+    print_test("Stat Operations");
 
-            case 2: /* Create directory */
-                if (read_line("Directory name: ", name, sizeof(name)) != 0) break;
-                if (strlen(name) == 0) {
-                    printf("✗ Empty name\n");
-                    break;
-                }
-                printf("Creating directory '%s'...\n", name);
-                if (fs_mkdir(name, 0755) == 0) {
-                    printf("✓ Directory created successfully\n");
-                } else {
-                    printf("✗ Failed to create directory\n");
-                }
-                break;
+    stat_t st;
+    if (stat("/home/user/test.txt", &st) == 0) {
+        char name_str[MAX_NAME_LEN + 1];
+        u64_to_name(st.name, name_str, sizeof(name_str));
 
-            case 3: /* Create file */
-                if (read_line("File name: ", name, sizeof(name)) != 0) break;
-                if (strlen(name) == 0) {
-                    printf("✗ Empty name\n");
-                    break;
-                }
-                printf("Creating file '%s'...\n", name);
-                if (fs_touch(name, 0644) == 0) {
-                    printf("✓ File created successfully\n");
-                } else {
-                    printf("✗ Failed to create file\n");
-                }
-                break;
+        printf("File: %s\n", name_str);
+        printf("  Size: %u bytes\n", st.size);
+        printf("  UID: %u, GID: %u\n", st.uid, st.gid);
+        printf("  Permissions: 0%03o\n", st.perm & 0x1FF);
+        printf("  Access time: %u.%09u\n", st.atime.seconds, st.atime.nanoseconds);
+        printf("  Modify time: %u.%09u\n", st.mtime.seconds, st.mtime.nanoseconds);
+        printf("  Change time: %u.%09u\n", st.ctime.seconds, st.ctime.nanoseconds);
+    }
+}
 
-            case 4: /* Write to file */
-                if (read_line("File name: ", name, sizeof(name)) != 0) break;
-                if (strlen(name) == 0) {
-                    printf("✗ Empty name\n");
-                    break;
-                }
-                if (read_line("Data to write: ", data, sizeof(data)) != 0) break;
-                printf("Writing to '%s'...\n", name);
-                if (fs_write(name, data) == 0) {
-                    printf("✓ Data written successfully\n");
-                } else {
-                    printf("✗ Failed to write data\n");
-                }
-                break;
+void test_permissions(void) {
+    print_test("Permission Operations");
 
-            case 5: /* Read from file */
-                if (read_line("File name: ", name, sizeof(name)) != 0) break;
-                if (strlen(name) == 0) {
-                    printf("✗ Empty name\n");
-                    break;
-                }
-                printf("Reading from '%s'...\n", name);
-                if (fs_read(name, buf, sizeof(buf)) == 0) {
-                    printf("\n--- File Contents ---\n");
-                    printf("%s\n", buf);
-                    printf("--- End ---\n");
-                } else {
-                    printf("✗ Failed to read file\n");
-                }
-                break;
+    /* Test chmod */
+    printf("\n1. Testing chmod...\n");
+    if (chmod("/home/user/test.txt", PERM_600) == 0) {
+        printf("   ✓ Changed permissions to 0600\n");
 
-            case 6: /* Delete */
-                if (read_line("Name to delete: ", name, sizeof(name)) != 0) break;
-                if (strlen(name) == 0) {
-                    printf("✗ Empty name\n");
-                    break;
-                }
-                printf("Deleting '%s'...\n", name);
-                if (fs_unlink(name) == 0) {
-                    printf("✓ Deleted successfully\n");
-                } else {
-                    printf("✗ Failed to delete (may be non-empty directory)\n");
-                }
-                break;
+        stat_t st;
+        stat("/home/user/test.txt", &st);
+        printf("   New permissions: 0%03o\n", st.perm & 0x1FF);
+    }
 
-            case 7: /* Change directory */
-                if (read_line("Directory name: ", name, sizeof(name)) != 0) break;
-                if (strlen(name) == 0) {
-                    printf("✗ Empty name\n");
-                    break;
-                }
-                printf("Changing to directory '%s'...\n", name);
-                if (fs_cd_down(name) == 0) {
-                    printf("✓ Changed directory\n");
-                } else {
-                    printf("✗ Failed to change directory\n");
-                }
-                break;
+    /* Test chown (root only) */
+    printf("\n2. Testing chown (as root)...\n");
+    if (chown("/home/user/test.txt", 0, 0) == 0) {
+        printf("   ✓ Changed ownership to UID=0, GID=0\n");
+    }
+}
 
-            case 8: /* Parent directory */
-                printf("Going to parent directory...\n");
-                if (fs_cd_up() == 0) {
-                    printf("✓ Changed to parent directory\n");
-                } else {
-                    printf("✗ Already at root directory\n");
-                }
-                break;
+void test_copy_move(void) {
+    print_test("Copy and Move Operations");
 
-            case 9: /* Run demo */
-                run_demo();
-                printf("\nPress Enter to continue...");
-                getchar();
-                break;
+    /* Test copy */
+    printf("\n1. Testing copy...\n");
+    if (copy("/home/user/test.txt", "/tmp/test_copy.txt") == 0) {
+        printf("   ✓ Copied /home/user/test.txt to /tmp/test_copy.txt\n");
 
-            case 10: /* Show current path (pwd) */
-                {
-                    char path[256];
-                    get_pwd(path, sizeof(path));
-                    printf("\nCurrent directory: %s\n", path);
-                }
-                break;
-
-            case 11: /* List with permissions */
-                list_directory_detailed();
-                break;
-
-            case 12: /* Change permissions */
-                change_permissions();
-                break;
-
-            case 13: /* Show user info */
-                show_user_info();
-                break;
-
-            case 14: /* Change owner */
-                change_owner();
-                break;
-
-            case 15: /* Copy file */
-                copy_file();
-                break;
-
-            case 16: /* Move/Rename */
-                move_file();
-                break;
-
-            case 18: /* Disk usage */
-                show_disk_usage();
-                break;
-
-            case 19: /* File info */
-                show_file_info();
-                break;
-
-            case 21: /* Search in files */
-                grep_files();
-                break;
-
-            case 22: /* View file */
-                view_file();
-                break;
-
-            case 23: /* Edit file */
-                edit_file();
-                break;
-
-            case 24: /* File count */
-                count_files();
-                break;
-
-            case 30: /* Add user */
-                add_user_cmd();
-                break;
-
-            case 31: /* Delete user */
-                delete_user_cmd();
-                break;
-
-            case 32: /* List users */
-                list_users();
-                break;
-
-            case 36: /* System info */
-                show_system_info();
-                break;
-
-            case 37: /* Clear screen */
-                clear_screen();
-                break;
-
-            case 38: /* Command history */
-                show_history();
-                break;
-
-            case 39: /* Help */
-                show_help();
-                break;
-
-            case 40: /* About */
-                show_about();
-                break;
-
-            case 41: /* Append to file */
-                append_to_file();
-                break;
-
-            case 42: /* Head */
-                show_head();
-                break;
-
-            case 43: /* Tail */
-                show_tail();
-                break;
-
-            case 44: /* Word count */
-                word_count();
-                break;
-
-            case 45: /* Compare files */
-                compare_files();
-                break;
-
-            case 46: /* Concatenate files */
-                concatenate_files();
-                break;
-
-            default:
-                printf("\n✗ Invalid choice. Please try again.\n");
-                break;
+        /* Verify copy */
+        stat_t st;
+        if (stat("/tmp/test_copy.txt", &st) == 0) {
+            printf("   ✓ Copy verified (size: %u bytes)\n", st.size);
         }
     }
+
+    /* Test rename */
+    printf("\n2. Testing rename...\n");
+    if (rename("/tmp/test_copy.txt", "/tmp/renamed.txt") == 0) {
+        printf("   ✓ Renamed /tmp/test_copy.txt to /tmp/renamed.txt\n");
+    }
+
+    /* Test move */
+    printf("\n3. Testing move...\n");
+    if (move("/tmp/renamed.txt", "/home/user/moved.txt") == 0) {
+        printf("   ✓ Moved /tmp/renamed.txt to /home/user/moved.txt\n");
+    }
+}
+
+void test_truncate(void) {
+    print_test("Truncate Operation");
+
+    /* Get original size */
+    stat_t st;
+    stat("/home/user/test.txt", &st);
+    printf("Original file size: %u bytes\n", st.size);
+
+    /* Truncate to smaller size */
+    if (truncate("/home/user/test.txt", 13) == 0) {
+        printf("✓ Truncated to 13 bytes\n");
+
+        stat("/home/user/test.txt", &st);
+        printf("New file size: %u bytes\n", st.size);
+
+        /* Read truncated content */
+        int fd = open("/home/user/test.txt", O_RDONLY, 0);
+        if (fd >= 0) {
+            char buf[256];
+            ssize_t nread = read(fd, buf, sizeof(buf) - 1);
+            buf[nread] = '\0';
+            printf("Content: '%s'\n", buf);
+            close(fd);
+        }
+    }
+}
+
+void test_remove(void) {
+    print_test("Remove Operations");
+
+    printf("\n1. Removing file...\n");
+    if (rm("/home/user/moved.txt") == 0) {
+        printf("   ✓ Removed /home/user/moved.txt\n");
+    }
+
+    printf("\n2. Removing directory (recursive)...\n");
+    if (rm("/usr") == 0) {
+        printf("   ✓ Removed /usr\n");
+    }
+}
+
+void test_user_management(void) {
+    print_test("User Management");
+
+    /* Add new user */
+    printf("\n1. Adding new user...\n");
+    if (addusr(100, 100) == 0) {
+        printf("   ✓ Added user UID=100, GID=100\n");
+    }
+
+    /* Switch user */
+    printf("\n2. Switching user...\n");
+    if (chusr(100, 100) == 0) {
+        printf("   ✓ Switched to UID=100, GID=100\n");
+        printf("   Current user: UID=%d, GID=%d\n", fs_current_uid, fs_current_gid);
+    }
+
+    /* Test permission check (should fail for write) */
+    printf("\n3. Testing permission enforcement...\n");
+    int fd = open("/home/user/test.txt", O_WRONLY, 0);
+    if (fd < 0) {
+        printf("   ✓ Write denied (permissions: 0600, owner: UID=0)\n");
+    } else {
+        printf("   ✗ Write should have been denied\n");
+        close(fd);
+    }
+
+    /* Switch back to root */
+    chusr(0, 0);
+    printf("   ✓ Switched back to root (UID=0, GID=0)\n");
+}
+
+void test_large_file(void) {
+    print_test("Large File Test (Multiple Blocks)");
+
+    /* Create large file that spans multiple blocks */
+    printf("\nCreating file with 1000 bytes...\n");
+    int fd = open("/tmp/large.txt", O_CREAT | O_WRONLY, PERM_644);
+    if (fd >= 0) {
+        char data[1000];
+        for (int i = 0; i < 1000; i++) {
+            data[i] = 'A' + (i % 26);
+        }
+
+        ssize_t written = write(fd, data, 1000);
+        printf("✓ Wrote %zd bytes\n", written);
+        close(fd);
+
+        /* Read back */
+        fd = open("/tmp/large.txt", O_RDONLY, 0);
+        if (fd >= 0) {
+            char buf[1000];
+            ssize_t nread = read(fd, buf, 1000);
+            printf("✓ Read back %zd bytes\n", nread);
+
+            /* Verify data */
+            bool correct = true;
+            for (int i = 0; i < 1000; i++) {
+                if (buf[i] != 'A' + (i % 26)) {
+                    correct = false;
+                    break;
+                }
+            }
+            printf("%s Data verification %s\n",
+                   correct ? "✓" : "✗",
+                   correct ? "passed" : "failed");
+            close(fd);
+        }
+    }
+}
+
+int main(void) {
+    printf("\n");
+    print_separator();
+    printf("LFS (Linux-like File System) Demo\n");
+    printf("POSIX-like API Implementation\n");
+    print_separator();
+
+    /* Run all tests */
+    test_init();
+    test_directory_operations();
+    test_file_operations();
+    test_stat();
+    test_permissions();
+    test_copy_move();
+    test_truncate();
+    test_remove();
+    test_user_management();
+    test_large_file();
+
+    printf("\n");
+    print_separator();
+    printf("All tests completed!\n");
+    print_separator();
+    printf("\n");
 
     return 0;
 }

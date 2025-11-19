@@ -1,60 +1,185 @@
+/**
+ * @file fs_node.h
+ * @brief File system node structures and utilities per specification
+ */
+
 #ifndef FS_NODE_H
 #define FS_NODE_H
 
 #include <stdint.h>
-#include <time.h>
-#include "config.h"
+#include <stddef.h>
+#include <stdbool.h>
 
-/* Node types: either a file or a directory */
-typedef enum {
-    NODE_FILE,
-    NODE_DIR
-} node_type_t;
+/* ========== Configuration ========== */
+#define MAX_NAME_LEN     8      /* Maximum node name length (8 ASCII chars) */
+#define MAX_NODES        512    /* Maximum total nodes in the system */
+#define BLOCK_SIZE       256    /* File data block size */
 
-typedef struct fs_node fs_node_t;
+/* ========== Timestamp Structure ========== */
+/**
+ * Timestamp with seconds and nanoseconds since epoch
+ */
+typedef struct timestamp_t {
+    uint32_t seconds;
+    uint32_t nanoseconds;
+} timestamp_t;
 
-/* Filesystem node structure */
-typedef struct fs_node {
-    node_type_t type;        /* Node type: file or directory */
-    uint64_t name;           /* Name stored as uint64_t */
-    uid_t uid;               /* Owner user ID */
-    gid_t gid;               /* Owner group ID */
-    mode_t mode;             /* Permission bits (rwxrwxrwx) */
-    time_t atime;            /* Last access time */
-    time_t mtime;            /* Last modification time */
-    time_t ctime;            /* Last status change time */
-    fs_node_t *parent;       /* NULL if this is the root */
-    fs_node_t *sibling;      /* Next node in the same directory (linked list) */
+/* ========== Node Type ========== */
+/**
+ * Node type bits (stored in perm field bit 9)
+ * 0 = file, 1 = directory
+ */
+#define NODE_TYPE_FILE      0
+#define NODE_TYPE_DIR       1
+
+/* ========== Permission Bits ========== */
+/**
+ * Permission bit layout (16-bit):
+ * Bits 15-10: Reserved
+ * Bit  9:     Node type (0=file, 1=directory)
+ * Bits 8-6:   User permissions (rwx)
+ * Bits 5-3:   Group permissions (rwx)
+ * Bits 2-0:   Others permissions (rwx)
+ */
+
+/* Permission masks */
+#define PERM_TYPE_MASK      0x0200  /* Bit 9: node type */
+#define PERM_USER_R         0x0100  /* Bit 8: user read */
+#define PERM_USER_W         0x0080  /* Bit 7: user write */
+#define PERM_USER_X         0x0040  /* Bit 6: user execute */
+#define PERM_GROUP_R        0x0020  /* Bit 5: group read */
+#define PERM_GROUP_W        0x0010  /* Bit 4: group write */
+#define PERM_GROUP_X        0x0008  /* Bit 3: group execute */
+#define PERM_OTHER_R        0x0004  /* Bit 2: others read */
+#define PERM_OTHER_W        0x0002  /* Bit 1: others write */
+#define PERM_OTHER_X        0x0001  /* Bit 0: others execute */
+
+/* Permission groups */
+#define PERM_USER_MASK      0x01C0
+#define PERM_GROUP_MASK     0x0038
+#define PERM_OTHER_MASK     0x0007
+
+/* Common permission patterns (without type bit) */
+#define PERM_644            0x01A4  /* rw-r--r-- */
+#define PERM_755            0x01ED  /* rwxr-xr-x */
+#define PERM_600            0x0180  /* rw------- */
+#define PERM_700            0x01C0  /* rwx------ */
+
+/* Macros to work with permissions */
+#define IS_DIR(perm)        ((perm) & PERM_TYPE_MASK)
+#define IS_FILE(perm)       (!((perm) & PERM_TYPE_MASK))
+#define SET_DIR_TYPE(perm)  ((perm) | PERM_TYPE_MASK)
+#define SET_FILE_TYPE(perm) ((perm) & ~PERM_TYPE_MASK)
+
+/* ========== File Data Block ========== */
+/**
+ * Memory block for file data (chained)
+ */
+typedef struct file_block {
+    uint8_t data[BLOCK_SIZE];
+    struct file_block *next;
+} file_block_t;
+
+/* ========== Node Structure ========== */
+typedef struct node_t node_t;
+
+/**
+ * Filesystem node metadata (no padding guaranteed for current layout)
+ * Total size: 32 bytes for metadata
+ */
+struct node_t {
+    uint64_t    name;        /* 8 bytes: node name (max 8 ASCII chars) */
+    uint16_t    perm;        /* 2 bytes: permissions + type bit */
+    uint8_t     uid;         /* 1 byte: owner user ID */
+    uint8_t     gid;         /* 1 byte: owner group ID */
+    uint32_t    size;        /* 4 bytes: file size in bytes */
+    timestamp_t atime;       /* 8 bytes: access time */
+    timestamp_t mtime;       /* 8 bytes: modification time */
+    timestamp_t ctime;       /* 8 bytes: change time */
+
+    /* Directory structure (separate linked lists recommended) */
+    node_t *parent;          /* Parent directory (NULL for root) */
+    node_t *next_sibling;    /* Next sibling in parent's list */
+
+    /* Type-specific data */
     union {
-        struct {              /* For directories */
-            fs_node_t *children; /* Head of the child list (files + directories) */
-        } d;
-        struct {              /* For files */
-            size_t size;         /* File size in bytes */
-            char data[MAX_FILE_SIZE]; /* File contents */
-        } f;
-    } u;
-} fs_node_t;
+        /* For directories */
+        struct {
+            node_t *first_subdir;  /* First subdirectory */
+            node_t *first_file;    /* First file */
+        } dir;
 
-/* Static array of nodes (preallocated) */
-extern fs_node_t fs_nodes[MAX_NODES];
-extern size_t    fs_node_count;
+        /* For files */
+        struct {
+            file_block_t *first_block;  /* First data block */
+        } file;
+    } data;
+};
 
-/* Root directory pointer */
-extern fs_node_t *fs_root;
+/* ========== Global Filesystem State ========== */
+extern node_t *fs_root;           /* Root directory */
+extern node_t *fs_cwd;            /* Current working directory */
+extern uint8_t fs_current_uid;    /* Current user ID */
+extern uint8_t fs_current_gid;    /* Current group ID */
 
-/* Converts a string name into a uint64_t representation */
-uint64_t name_to_u64(const char *s);
+/* ========== Utility Functions ========== */
 
-/* Finds a child node by name under a given directory */
-fs_node_t *fs_find_child(fs_node_t *dir, uint64_t name);
+/**
+ * Convert string to 64-bit name (max 8 ASCII characters)
+ */
+uint64_t name_to_u64(const char *str);
 
-/* Creates a new filesystem node - ADDED THIS */
-fs_node_t *fs_new_node(node_type_t type, const char *name, uid_t uid, gid_t gid, mode_t mode);
+/**
+ * Convert 64-bit name to string
+ */
+void u64_to_name(uint64_t name, char *buf, size_t bufsize);
 
-/* Adds a child node to a directory - ADDED THIS */
-int fs_add_child(fs_node_t *dir, fs_node_t *child);
+/**
+ * Get current system timestamp (hook for external implementation)
+ */
+timestamp_t get_current_time(void);
 
+/**
+ * Allocate a new node from the node pool
+ */
+node_t *alloc_node(void);
 
+/**
+ * Free a node back to the pool
+ */
+void free_node(node_t *node);
+
+/**
+ * Allocate a file data block from memory pool
+ */
+file_block_t *alloc_block(void);
+
+/**
+ * Free a file data block
+ */
+void free_block(file_block_t *block);
+
+/**
+ * Find child node by name in directory
+ */
+node_t *find_child(node_t *dir, uint64_t name);
+
+/**
+ * Add child node to directory (automatically sorts into subdirs/files list)
+ */
+int add_child(node_t *dir, node_t *child);
+
+/**
+ * Remove child node from directory
+ */
+int remove_child(node_t *dir, node_t *child);
+
+/**
+ * Check if current user has permission to access node
+ * @param node The node to check
+ * @param required_perm Required permission bits (PERM_USER_R, etc.)
+ * @return true if allowed, false otherwise
+ */
+bool check_permission(node_t *node, uint16_t required_perm);
 
 #endif /* FS_NODE_H */
