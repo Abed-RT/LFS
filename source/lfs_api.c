@@ -246,7 +246,7 @@ int open(const char *path, int flags, uint16_t perm) {
         node->mtime = now;
         node->ctime = now;
 
-        if (add_child(parent, node) != 0) {
+        if (add_child(parent, node, true) != 0) {  /* true = new creation */
             free_node(node);
             return -1;
         }
@@ -296,8 +296,15 @@ int open(const char *path, int flags, uint16_t perm) {
         fd_table[fd].offset = 0;
     }
 
-    /* Update access time */
-    update_atime(node);
+    /* Update timestamps based on open mode */
+    if (flags & O_WRONLY || flags & O_RDWR) {
+        /* Open file for writing: update atime + mtime + ctime */
+        update_atime(node);
+        update_mtime(node);
+    } else {
+        /* Open file for reading: update atime only */
+        update_atime(node);
+    }
 
     return fd;
 }
@@ -534,7 +541,7 @@ int mkdir(const char *path, uint16_t perm) {
     dir->mtime = now;
     dir->ctime = now;
 
-    if (add_child(parent, dir) != 0) {
+    if (add_child(parent, dir, true) != 0) {  /* true = new creation */
         free_node(dir);
         return -1;
     }
@@ -634,7 +641,7 @@ static int copy_file(node_t *src, node_t *dest_parent, const char *dest_name) {
         src_block = src_block->next;
     }
 
-    if (add_child(dest_parent, dest) != 0) {
+    if (add_child(dest_parent, dest, false) != 0) {  /* false = copy, not creation */
         free_node(dest);
         return -1;
     }
@@ -662,7 +669,7 @@ static int copy_dir(node_t *src, node_t *dest_parent, const char *dest_name) {
     dest->mtime = now;
     dest->ctime = now;
 
-    if (add_child(dest_parent, dest) != 0) {
+    if (add_child(dest_parent, dest, false) != 0) {  /* false = copy, not creation */
         free_node(dest);
         return -1;
     }
@@ -731,6 +738,9 @@ int copy(const char *src_path, const char *dest_path) {
     if (!check_permission(dest_parent, PERM_USER_W)) {
         return -1;
     }
+
+    /* Update source ctime per spec: "Copy file/directory" updates ctime */
+    update_ctime(src);
 
     return copy_node(src, dest_parent, child_name);
 }
@@ -832,7 +842,7 @@ int rename(const char *oldpath, const char *newpath) {
     update_ctime(node);
 
     /* Add to new parent */
-    return add_child(new_parent, node);
+    return add_child(new_parent, node, false);  /* false = moving existing node */
 }
 
 /* ========== Metadata Operations ========== */

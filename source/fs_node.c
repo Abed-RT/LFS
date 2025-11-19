@@ -187,7 +187,7 @@ node_t *find_child(node_t *dir, uint64_t name) {
     return NULL;
 }
 
-int add_child(node_t *dir, node_t *child) {
+int add_child(node_t *dir, node_t *child, bool is_creation) {
     if (dir == NULL || child == NULL || !IS_DIR(dir->perm)) {
         return -1;
     }
@@ -206,10 +206,18 @@ int add_child(node_t *dir, node_t *child) {
         dir->data.dir.first_file = child;
     }
 
-    /* Update directory timestamps */
+    /* Update directory timestamps based on operation type */
     timestamp_t now = get_current_time();
-    dir->mtime = now;
-    dir->ctime = now;
+    if (is_creation) {
+        /* Create new file/directory: atime + mtime + ctime */
+        dir->atime = now;
+        dir->mtime = now;
+        dir->ctime = now;
+    } else {
+        /* Add existing/copied node: mtime + ctime only */
+        dir->mtime = now;
+        dir->ctime = now;
+    }
 
     return 0;
 }

@@ -166,8 +166,11 @@ node_t *find_child(node_t *dir, uint64_t name);
 
 /**
  * Add child node to directory (automatically sorts into subdirs/files list)
+ * @param dir Parent directory
+ * @param child Child node to add
+ * @param is_creation True if this is a new creation (mkdir, touch), false if adding existing node (copy, rename)
  */
-int add_child(node_t *dir, node_t *child);
+int add_child(node_t *dir, node_t *child, bool is_creation);
 
 /**
  * Remove child node from directory
