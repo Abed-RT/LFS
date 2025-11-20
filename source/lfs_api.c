@@ -246,7 +246,7 @@ int open(const char *path, int flags, uint16_t perm) {
         node->mtime = now;
         node->ctime = now;
 
-        if (add_child(parent, node, true) != 0) {  /* true = new creation */
+        if (add_child(parent, node) != 0) {
             free_node(node);
             return -1;
         }
@@ -541,7 +541,7 @@ int mkdir(const char *path, uint16_t perm) {
     dir->mtime = now;
     dir->ctime = now;
 
-    if (add_child(parent, dir, true) != 0) {  /* true = new creation */
+    if (add_child(parent, dir) != 0) {
         free_node(dir);
         return -1;
     }
@@ -641,7 +641,7 @@ static int copy_file(node_t *src, node_t *dest_parent, const char *dest_name) {
         src_block = src_block->next;
     }
 
-    if (add_child(dest_parent, dest, false) != 0) {  /* false = copy, not creation */
+    if (add_child(dest_parent, dest) != 0) {
         free_node(dest);
         return -1;
     }
@@ -669,7 +669,7 @@ static int copy_dir(node_t *src, node_t *dest_parent, const char *dest_name) {
     dest->mtime = now;
     dest->ctime = now;
 
-    if (add_child(dest_parent, dest, false) != 0) {  /* false = copy, not creation */
+    if (add_child(dest_parent, dest) != 0) {
         free_node(dest);
         return -1;
     }
@@ -842,7 +842,7 @@ int rename(const char *oldpath, const char *newpath) {
     update_ctime(node);
 
     /* Add to new parent */
-    return add_child(new_parent, node, false);  /* false = moving existing node */
+    return add_child(new_parent, node);
 }
 
 /* ========== Metadata Operations ========== */

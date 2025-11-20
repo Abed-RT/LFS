@@ -187,7 +187,7 @@ node_t *find_child(node_t *dir, uint64_t name) {
     return NULL;
 }
 
-int add_child(node_t *dir, node_t *child, bool is_creation) {
+int add_child(node_t *dir, node_t *child) {
     if (dir == NULL || child == NULL || !IS_DIR(dir->perm)) {
         return -1;
     }
@@ -206,18 +206,11 @@ int add_child(node_t *dir, node_t *child, bool is_creation) {
         dir->data.dir.first_file = child;
     }
 
-    /* Update directory timestamps based on operation type */
+    /* Per spec "add/remove file/directory in directory":
+     * Parent directory ALWAYS gets mtime + ctime only (NEVER atime) */
     timestamp_t now = get_current_time();
-    if (is_creation) {
-        /* Create new file/directory: atime + mtime + ctime */
-        dir->atime = now;
-        dir->mtime = now;
-        dir->ctime = now;
-    } else {
-        /* Add existing/copied node: mtime + ctime only */
-        dir->mtime = now;
-        dir->ctime = now;
-    }
+    dir->mtime = now;
+    dir->ctime = now;
 
     return 0;
 }
