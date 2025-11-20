@@ -379,13 +379,6 @@ Choice: 20
 - **In-memory only**: No persistence beyond linker section (hook provided)
 - **No symbolic links**: Only files and directories
 
-## Future Enhancements
-
-The implementation provides hooks for:
-- `ioctl()`: I/O control operations
-- `get_current_time()`: Custom time source (currently uses `clock_gettime`)
-- Directory read permission: Reserved for future use
-- File execute permission: Reserved for future use
 
 ## License
 
