@@ -4,9 +4,13 @@
 
 # Compiler and flags
 CC = gcc
-CFLAGS = -Wall -Wextra -Werror -std=c11 -pedantic -O2 -Isource
-CFLAGS_DEBUG = -Wall -Wextra -std=c11 -pedantic -g -O0 -DDEBUG -Isource
-LDFLAGS = -lrt
+CPPFLAGS = -D_GNU_SOURCE
+CFLAGS = -std=gnu99 -Wall -Wextra -Werror -Winline -Wconversion -Wpadded -Wshadow -Wundef \
+         -Wdouble-promotion -fno-common -fstack-usage -ffunction-sections -fdata-sections -O2 -Isource
+CFLAGS_DEBUG = -std=gnu99 -Wall -Wextra -Winline -Wconversion -Wpadded -Wshadow -Wundef \
+               -Wdouble-promotion -fno-common -fstack-usage -ffunction-sections -fdata-sections \
+               -g -O0 -DDEBUG -Isource
+LDFLAGS = -lrt -Wl,--gc-sections -Wl,--print-gc-sections -Wl,-Map=$(BIN_DIR)/lfs.map
 
 # Directories
 SRC_DIR = source
@@ -51,12 +55,12 @@ $(TARGET): $(ALL_OBJS)
 # Compile main.c from root directory
 $(OBJ_DIR)/main.o: $(MAIN_SOURCE)
 	@echo "Compiling $<..."
-	@$(CC) $(CFLAGS) -c $< -o $@
+	@$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
 # Compile source files from source directory
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c
 	@echo "Compiling $<..."
-	@$(CC) $(CFLAGS) -c $< -o $@
+	@$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
 # Clean build artifacts
 clean:
@@ -88,6 +92,6 @@ help:
 .PHONY: all debug directories clean run help
 
 # Dependencies
-$(OBJ_DIR)/main.o: main.c $(SRC_DIR)/lfs_api.h $(SRC_DIR)/fs_node.h
-$(OBJ_DIR)/fs_node.o: $(SRC_DIR)/fs_node.c $(SRC_DIR)/fs_node.h
-$(OBJ_DIR)/lfs_api.o: $(SRC_DIR)/lfs_api.c $(SRC_DIR)/lfs_api.h $(SRC_DIR)/fs_node.h
+$(OBJ_DIR)/main.o: main.c $(SRC_DIR)/lfs_api.h $(SRC_DIR)/fs_node.h $(SRC_DIR)/lfs_cfg.h
+$(OBJ_DIR)/fs_node.o: $(SRC_DIR)/fs_node.c $(SRC_DIR)/fs_node.h $(SRC_DIR)/lfs_cfg.h
+$(OBJ_DIR)/lfs_api.o: $(SRC_DIR)/lfs_api.c $(SRC_DIR)/lfs_api.h $(SRC_DIR)/fs_node.h $(SRC_DIR)/lfs_cfg.h

@@ -3,1018 +3,1267 @@
  * @brief POSIX-like file system API implementation
  */
 
+/* ========== Includes ========== */
 #include "lfs_api.h"
 #include "fs_node.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 
-/* ========== File Descriptor Table ========== */
-static file_descriptor_t fd_table[MAX_OPEN_FILES];
+/* ========== Type Declarations ========== */
 
-/* ========== User Table ========== */
-static user_entry_t user_table[MAX_USERS];
+/* Stack entry for iterative rm_recursive */
+typedef struct rm_stack_entry {
+    node_t *node_p;
+    uint8_t state;  /* 0=initial, 1=processing_subdirs, 2=processing_files, 3=cleanup */
+    uint8_t padding[7];  /* Explicit padding to avoid -Wpadded warning */
+} rm_stack_entry_t;
 
-/* ========== Forward Declarations ========== */
-void init_memory_pools(void);
-static void update_atime(node_t *node);
-static void update_mtime(node_t *node);
-static void update_ctime(node_t *node);
+/* ========== Static Globals ========== */
 
-/* ========== Initialization ========== */
+/* File descriptor table */
+static file_descriptor_t fd_table[LFS_CFG_MAX_OPEN_FILES];
 
-int init_fs(void) {
+/* User table stored in dedicated linker section */
+static user_entry_t user_table[LFS_CFG_MAX_USERS] __attribute__((section(".user_table")));
+
+/* Thread safety runtime control */
+#if LFS_CFG_THREAD_SAFE
+static uint16_t lfs_runtime_lock_enabled = (uint16_t)0;
+#endif
+
+/* ========== Static Helper Functions ========== */
+
+/**
+ * Update access time of a node
+ * @param node_p Node to update
+ */
+static inline void update_atime(node_t *node_p) {
+    if (node_p != NULL) {
+        node_p->atime = get_current_time();
+    }
+}
+
+/**
+ * Update modification time and change time of a node
+ * @param node_p Node to update
+ */
+static inline void update_mtime(node_t *node_p) {
+    if (node_p != NULL) {
+        timestamp_t now = get_current_time();
+        node_p->mtime = now;
+        node_p->ctime = now;
+    }
+}
+
+/**
+ * Update change time of a node
+ * @param node_p Node to update
+ */
+static inline void update_ctime(node_t *node_p) {
+    if (node_p != NULL) {
+        node_p->ctime = get_current_time();
+    }
+}
+
+/**
+ * Resolve a path to a node
+ * WARNING: Uses strtok which is not thread-safe
+ * @param path_p Path to resolve (absolute or relative)
+ * @return Pointer to node, NULL if not found
+ */
+static node_t *resolve_path(const char *path_p) {
+    if (path_p == NULL || path_p[0] == '\0') {
+        return NULL;
+    }
+
+    node_t *current_p;
+
+    /* Start from root or cwd */
+    if (path_p[0] == '/') {
+        current_p = get_fs_root();
+        path_p++;  /* Skip leading '/' */
+    } else {
+        current_p = get_fs_cwd();
+    }
+
+    /* Handle root or empty path */
+    if (*path_p == '\0') {
+        return current_p;
+    }
+
+    /* Tokenize and traverse path */
+    char path_copy[LFS_CFG_MAX_PATH_LEN];
+    strncpy(path_copy, path_p, (uint32_t)(LFS_CFG_MAX_PATH_LEN - 1));
+    path_copy[LFS_CFG_MAX_PATH_LEN - 1] = '\0';
+
+    char *token_p = strtok(path_copy, "/");
+    while (token_p != NULL) {
+        if (strcmp(token_p, ".") == 0) {
+            /* Current directory - no change */
+        } else if (strcmp(token_p, "..") == 0) {
+            /* Parent directory */
+            if (current_p->parent_p != NULL) {
+                current_p = current_p->parent_p;
+            }
+        } else {
+            /* Find child */
+            uint64_t name = name_to_u64(token_p);
+            node_t *child_p = find_child(current_p, name);
+            if (child_p == NULL) {
+                return NULL;  /* Path not found */
+            }
+            current_p = child_p;
+        }
+        token_p = strtok(NULL, "/");
+    }
+
+    return current_p;
+}
+
+/**
+ * Split path into parent path and child name
+ * @param path_p Full path
+ * @param parent_path_p Buffer for parent path
+ * @param child_name_p Buffer for child name
+ * @return LFS_OK on success, error code on failure
+ */
+static lfs_status_e split_path(const char *path_p, char *parent_path_p, char *child_name_p) {
+    if (path_p == NULL || parent_path_p == NULL || child_name_p == NULL) {
+        return LFS_ERR_NULL_PTR;
+    }
+
+    /* Find last '/' */
+    const char *last_slash_p = strrchr(path_p, '/');
+
+    if (last_slash_p == NULL) {
+        /* No slash - relative path in current directory */
+        strcpy(parent_path_p, ".");
+        strncpy(child_name_p, path_p, sizeof(uint64_t));
+        child_name_p[sizeof(uint64_t)] = '\0';
+    } else if (last_slash_p == path_p) {
+        /* Root directory */
+        strcpy(parent_path_p, "/");
+        strncpy(child_name_p, last_slash_p + 1, sizeof(uint64_t));
+        child_name_p[sizeof(uint64_t)] = '\0';
+    } else {
+        /* Copy parent path */
+        uint32_t parent_len = (uint32_t)(last_slash_p - path_p);
+        if (parent_len >= (uint32_t)LFS_CFG_MAX_PATH_LEN) {
+            parent_len = (uint32_t)(LFS_CFG_MAX_PATH_LEN - 1);
+        }
+        strncpy(parent_path_p, path_p, parent_len);
+        parent_path_p[parent_len] = '\0';
+
+        /* Copy child name */
+        strncpy(child_name_p, last_slash_p + 1, sizeof(uint64_t));
+        child_name_p[sizeof(uint64_t)] = '\0';
+    }
+
+    return LFS_OK;
+}
+
+/**
+ * Allocate a file descriptor
+ * @return File descriptor index, negative error code on failure
+ */
+static int32_t alloc_fd(void) {
+    for (uint32_t i = (uint32_t)0; i < (uint32_t)LFS_CFG_MAX_OPEN_FILES; i++) {
+        if (fd_table[i].in_use == (uint16_t)0) {
+            fd_table[i].in_use = (uint16_t)1;
+            return (int32_t)i;
+        }
+    }
+    return (int32_t)LFS_ERR_NO_MEMORY;  /* No free file descriptors */
+}
+
+/**
+ * Free a file descriptor
+ * @param fd File descriptor to free
+ */
+static void free_fd(int32_t fd) {
+    if (fd >= (int32_t)0 && fd < (int32_t)LFS_CFG_MAX_OPEN_FILES) {
+        fd_table[fd].in_use = (uint16_t)0;
+        fd_table[fd].node_p = NULL;
+        fd_table[fd].offset = (uint32_t)0;
+        fd_table[fd].flags = (uint16_t)0;
+    }
+}
+
+/**
+ * Handle O_CREAT flag in open()
+ * @param path_p Path to file
+ * @param perm Permissions for new file
+ * @return Pointer to created node, NULL on failure
+ */
+static node_t *handle_o_creat(const char *path_p, uint16_t perm) {
+    char parent_path[LFS_CFG_MAX_PATH_LEN];
+    char child_name[sizeof(uint64_t) + 1];
+
+    if (split_path(path_p, parent_path, child_name) != LFS_OK) {
+        return NULL;
+    }
+
+    node_t *parent_p = resolve_path(parent_path);
+    if (parent_p == NULL || !is_dir(parent_p->perm)) {
+        return NULL;
+    }
+
+    /* Check write permission on parent */
+    if (!check_permission(parent_p, PERM_USER_W)) {
+        return NULL;
+    }
+
+    /* Create new file node */
+    node_t *node_p = alloc_node();
+    if (node_p == NULL) {
+        return NULL;
+    }
+
+    node_p->name = name_to_u64(child_name);
+    node_p->perm = set_file_type(perm);
+    node_p->uid = get_fs_current_uid();
+    node_p->gid = get_fs_current_gid();
+    node_p->size = (uint32_t)0;
+    node_p->data.file.first_block_p = NULL;
+
+    timestamp_t now = get_current_time();
+    node_p->atime = now;
+    node_p->mtime = now;
+    node_p->ctime = now;
+
+    if (add_child(parent_p, node_p) != LFS_OK) {
+        free_node(node_p);
+        return NULL;
+    }
+
+    return node_p;
+}
+
+/**
+ * Handle O_TRUNC flag in open()
+ * @param node_p Node to truncate
+ */
+static void handle_o_trunc(node_t *node_p) {
+    if (node_p == NULL || !is_file(node_p->perm)) {
+        return;
+    }
+
+    /* Free all blocks */
+    file_block_t *block_p = node_p->data.file.first_block_p;
+    while (block_p != NULL) {
+        file_block_t *next_p = block_p->next_p;
+        free_block(block_p);
+        block_p = next_p;
+    }
+    node_p->data.file.first_block_p = NULL;
+    node_p->size = (uint32_t)0;
+    update_mtime(node_p);
+}
+
+/**
+ * Handle O_APPEND flag in open()
+ * @param fd File descriptor
+ * @param node_p Node being opened
+ */
+static void handle_o_append(int32_t fd, node_t *node_p) {
+    if (node_p != NULL) {
+        fd_table[fd].offset = node_p->size;
+    }
+}
+
+/**
+ * Copy a file node
+ * @param src_p Source file node
+ * @param dest_parent_p Destination parent directory
+ * @param dest_name_p Destination name
+ * @return LFS_OK on success, error code on failure
+ */
+static lfs_status_e copy_file(node_t *src_p, node_t *dest_parent_p, const char *dest_name_p) {
+    /* Create new file */
+    node_t *dest_p = alloc_node();
+    if (dest_p == NULL) {
+        return LFS_ERR_NO_MEMORY;
+    }
+
+    dest_p->name = name_to_u64(dest_name_p);
+    dest_p->perm = src_p->perm;
+    dest_p->uid = get_fs_current_uid();
+    dest_p->gid = get_fs_current_gid();
+    dest_p->size = src_p->size;
+    dest_p->data.file.first_block_p = NULL;
+
+    timestamp_t now = get_current_time();
+    dest_p->atime = now;
+    dest_p->mtime = now;
+    dest_p->ctime = now;
+
+    /* Copy file data */
+    file_block_t *src_block_p = src_p->data.file.first_block_p;
+    file_block_t **dest_block_pp = &dest_p->data.file.first_block_p;
+
+    while (src_block_p != NULL) {
+        *dest_block_pp = alloc_block();
+        if (*dest_block_pp == NULL) {
+            free_node(dest_p);
+            return LFS_ERR_NO_MEMORY;
+        }
+
+        memcpy((*dest_block_pp)->data, src_block_p->data, (uint32_t)LFS_CFG_BLOCK_SIZE);
+        dest_block_pp = &(*dest_block_pp)->next_p;
+        src_block_p = src_block_p->next_p;
+    }
+
+    if (add_child(dest_parent_p, dest_p) != LFS_OK) {
+        free_node(dest_p);
+        return LFS_ERR_ALREADY_EXISTS;
+    }
+
+    return LFS_OK;
+}
+
+/**
+ * Copy a directory node (forward declaration for copy_node)
+ */
+static lfs_status_e copy_dir(node_t *src_p, node_t *dest_parent_p, const char *dest_name_p);
+
+/**
+ * Copy a node (file or directory)
+ * @param src_p Source node
+ * @param dest_parent_p Destination parent directory
+ * @param dest_name_p Destination name
+ * @return LFS_OK on success, error code on failure
+ */
+static lfs_status_e copy_node(node_t *src_p, node_t *dest_parent_p, const char *dest_name_p) {
+    if (is_dir(src_p->perm)) {
+        return copy_dir(src_p, dest_parent_p, dest_name_p);
+    } else {
+        return copy_file(src_p, dest_parent_p, dest_name_p);
+    }
+}
+
+/**
+ * Copy a directory node
+ * @param src_p Source directory node
+ * @param dest_parent_p Destination parent directory
+ * @param dest_name_p Destination name
+ * @return LFS_OK on success, error code on failure
+ */
+static lfs_status_e copy_dir(node_t *src_p, node_t *dest_parent_p, const char *dest_name_p) {
+    /* Create new directory */
+    node_t *dest_p = alloc_node();
+    if (dest_p == NULL) {
+        return LFS_ERR_NO_MEMORY;
+    }
+
+    dest_p->name = name_to_u64(dest_name_p);
+    dest_p->perm = src_p->perm;
+    dest_p->uid = get_fs_current_uid();
+    dest_p->gid = get_fs_current_gid();
+    dest_p->size = (uint32_t)0;
+    dest_p->data.dir.first_subdir_p = NULL;
+    dest_p->data.dir.first_file_p = NULL;
+
+    timestamp_t now = get_current_time();
+    dest_p->atime = now;
+    dest_p->mtime = now;
+    dest_p->ctime = now;
+
+    if (add_child(dest_parent_p, dest_p) != LFS_OK) {
+        free_node(dest_p);
+        return LFS_ERR_ALREADY_EXISTS;
+    }
+
+    /* Recursively copy subdirectories */
+    node_t *child_p = src_p->data.dir.first_subdir_p;
+    while (child_p != NULL) {
+        char child_name[sizeof(uint64_t) + 1];
+        u64_to_name(child_p->name, child_name, sizeof(child_name));
+
+        if (copy_node(child_p, dest_p, child_name) != LFS_OK) {
+            return LFS_ERR_NO_MEMORY;
+        }
+
+        child_p = child_p->next_sibling_p;
+    }
+
+    /* Recursively copy files */
+    child_p = src_p->data.dir.first_file_p;
+    while (child_p != NULL) {
+        char child_name[sizeof(uint64_t) + 1];
+        u64_to_name(child_p->name, child_name, sizeof(child_name));
+
+        if (copy_node(child_p, dest_p, child_name) != LFS_OK) {
+            return LFS_ERR_NO_MEMORY;
+        }
+
+        child_p = child_p->next_sibling_p;
+    }
+
+    return LFS_OK;
+}
+
+/**
+ * Remove node recursively (iterative implementation using stack)
+ * @param node_p Node to remove
+ * @return LFS_OK on success, error code on failure
+ */
+static lfs_status_e rm_recursive(node_t *node_p) {
+    #define RM_STACK_SIZE 64
+    rm_stack_entry_t stack[RM_STACK_SIZE];
+    uint32_t stack_top = (uint32_t)0;
+
+    /* Push initial node */
+    stack[stack_top].node_p = node_p;
+    stack[stack_top].state = (uint8_t)0;
+    stack_top++;
+
+    while (stack_top > (uint32_t)0) {
+        stack_top--;
+        rm_stack_entry_t entry = stack[stack_top];
+
+        if (entry.state == (uint8_t)0) {
+            /* Initial state: process directories */
+            if (is_dir(entry.node_p->perm)) {
+                /* Push back for cleanup later */
+                stack[stack_top].node_p = entry.node_p;
+                stack[stack_top].state = (uint8_t)1;
+                stack_top++;
+
+                /* Push subdirectories */
+                node_t *child_p = entry.node_p->data.dir.first_subdir_p;
+                while (child_p != NULL && stack_top < (uint32_t)RM_STACK_SIZE) {
+                    stack[stack_top].node_p = child_p;
+                    stack[stack_top].state = (uint8_t)0;
+                    stack_top++;
+                    child_p = child_p->next_sibling_p;
+                }
+            } else {
+                /* File: push for cleanup */
+                stack[stack_top].node_p = entry.node_p;
+                stack[stack_top].state = (uint8_t)3;
+                stack_top++;
+            }
+        } else if (entry.state == (uint8_t)1) {
+            /* Process files in directory */
+            stack[stack_top].node_p = entry.node_p;
+            stack[stack_top].state = (uint8_t)2;
+            stack_top++;
+
+            /* Push files */
+            node_t *child_p = entry.node_p->data.dir.first_file_p;
+            while (child_p != NULL && stack_top < (uint32_t)RM_STACK_SIZE) {
+                stack[stack_top].node_p = child_p;
+                stack[stack_top].state = (uint8_t)0;
+                stack_top++;
+                child_p = child_p->next_sibling_p;
+            }
+        } else if (entry.state == (uint8_t)2) {
+            /* Cleanup directory */
+            stack[stack_top].node_p = entry.node_p;
+            stack[stack_top].state = (uint8_t)3;
+            stack_top++;
+        } else if (entry.state == (uint8_t)3) {
+            /* Final cleanup: remove from parent and free */
+            if (entry.node_p->parent_p != NULL) {
+                remove_child(entry.node_p->parent_p, entry.node_p);
+            }
+            free_node(entry.node_p);
+        }
+    }
+
+    return LFS_OK;
+    #undef RM_STACK_SIZE
+}
+
+/* ========== Public API Functions ========== */
+
+/**
+ * Initialize the file system
+ * @return LFS_OK on success, error code on failure
+ */
+lfs_status_e init_fs(void) {
     /* Initialize memory pools */
     init_memory_pools();
 
     /* Initialize file descriptor table */
-    for (int i = 0; i < MAX_OPEN_FILES; i++) {
-        fd_table[i].in_use = false;
-        fd_table[i].node = NULL;
-        fd_table[i].offset = 0;
-        fd_table[i].flags = 0;
+    for (uint32_t i = (uint32_t)0; i < (uint32_t)LFS_CFG_MAX_OPEN_FILES; i++) {
+        fd_table[i].in_use = (uint16_t)0;
+        fd_table[i].node_p = NULL;
+        fd_table[i].offset = (uint32_t)0;
+        fd_table[i].flags = (uint16_t)0;
     }
 
     /* Initialize user table */
-    for (int i = 0; i < MAX_USERS; i++) {
-        user_table[i].in_use = false;
+    for (uint32_t i = (uint32_t)0; i < (uint32_t)LFS_CFG_MAX_USERS; i++) {
+        user_table[i].in_use = (uint16_t)0;
     }
 
     /* Add root user */
-    user_table[0].uid = 0;
-    user_table[0].gid = 0;
-    user_table[0].in_use = true;
+    user_table[0].uid = (uint8_t)0;
+    user_table[0].gid = (uint8_t)0;
+    user_table[0].in_use = (uint16_t)1;
 
     /* Set current user to root */
-    fs_current_uid = 0;
-    fs_current_gid = 0;
+    set_fs_current_uid((uint8_t)0);
+    set_fs_current_gid((uint8_t)0);
 
     /* Create root directory */
-    fs_root = alloc_node();
-    if (fs_root == NULL) {
-        return -1;
+    node_t *root_p = alloc_node();
+    if (root_p == NULL) {
+        return LFS_ERR_NO_MEMORY;
     }
 
-    fs_root->name = name_to_u64("/");
-    fs_root->perm = SET_DIR_TYPE(PERM_755);
-    fs_root->uid = 0;
-    fs_root->gid = 0;
-    fs_root->size = 0;
-    fs_root->parent = NULL;
-    fs_root->next_sibling = NULL;
-    fs_root->data.dir.first_subdir = NULL;
-    fs_root->data.dir.first_file = NULL;
+    root_p->name = name_to_u64("/");
+    root_p->perm = set_dir_type(PERM_755);
+    root_p->uid = (uint8_t)0;
+    root_p->gid = (uint8_t)0;
+    root_p->size = (uint32_t)0;
+    root_p->parent_p = NULL;
+    root_p->next_sibling_p = NULL;
+    root_p->data.dir.first_subdir_p = NULL;
+    root_p->data.dir.first_file_p = NULL;
 
     timestamp_t now = get_current_time();
-    fs_root->atime = now;
-    fs_root->mtime = now;
-    fs_root->ctime = now;
+    root_p->atime = now;
+    root_p->mtime = now;
+    root_p->ctime = now;
 
-    /* Set current working directory to root */
-    fs_cwd = fs_root;
+    /* Set root and cwd */
+    set_fs_root(root_p);
+    set_fs_cwd(root_p);
 
-    return 0;
+    return LFS_OK;
 }
 
-/* ========== Timestamp Update Helpers ========== */
-
-static void update_atime(node_t *node) {
-    if (node) {
-        node->atime = get_current_time();
-    }
-}
-
-static void update_mtime(node_t *node) {
-    if (node) {
-        timestamp_t now = get_current_time();
-        node->mtime = now;
-        node->ctime = now;
-    }
-}
-
-static void update_ctime(node_t *node) {
-    if (node) {
-        node->ctime = get_current_time();
-    }
-}
-
-/* ========== Path Resolution ========== */
-
-node_t *resolve_path(const char *path) {
-    if (path == NULL || path[0] == '\0') {
-        return NULL;
-    }
-
-    node_t *current;
-
-    /* Start from root or cwd */
-    if (path[0] == '/') {
-        current = fs_root;
-        path++;  /* Skip leading '/' */
-    } else {
-        current = fs_cwd;
-    }
-
-    /* Handle root or empty path */
-    if (*path == '\0') {
-        return current;
-    }
-
-    /* Tokenize and traverse path */
-    char path_copy[256];
-    strncpy(path_copy, path, sizeof(path_copy) - 1);
-    path_copy[sizeof(path_copy) - 1] = '\0';
-
-    char *token = strtok(path_copy, "/");
-    while (token != NULL) {
-        if (strcmp(token, ".") == 0) {
-            /* Current directory - no change */
-        } else if (strcmp(token, "..") == 0) {
-            /* Parent directory */
-            if (current->parent != NULL) {
-                current = current->parent;
-            }
-        } else {
-            /* Find child */
-            uint64_t name = name_to_u64(token);
-            node_t *child = find_child(current, name);
-            if (child == NULL) {
-                return NULL;  /* Path not found */
-            }
-            current = child;
-        }
-        token = strtok(NULL, "/");
-    }
-
-    return current;
-}
-
-int split_path(const char *path, char *parent_path, char *child_name) {
-    if (path == NULL || parent_path == NULL || child_name == NULL) {
-        return -1;
-    }
-
-    /* Find last '/' */
-    const char *last_slash = strrchr(path, '/');
-
-    if (last_slash == NULL) {
-        /* No slash - relative path in current directory */
-        strcpy(parent_path, ".");
-        strncpy(child_name, path, MAX_NAME_LEN);
-        child_name[MAX_NAME_LEN] = '\0';
-    } else if (last_slash == path) {
-        /* Root directory */
-        strcpy(parent_path, "/");
-        strncpy(child_name, last_slash + 1, MAX_NAME_LEN);
-        child_name[MAX_NAME_LEN] = '\0';
-    } else {
-        /* Copy parent path */
-        size_t parent_len = last_slash - path;
-        if (parent_len >= 256) parent_len = 255;
-        strncpy(parent_path, path, parent_len);
-        parent_path[parent_len] = '\0';
-
-        /* Copy child name */
-        strncpy(child_name, last_slash + 1, MAX_NAME_LEN);
-        child_name[MAX_NAME_LEN] = '\0';
-    }
-
-    return 0;
-}
-
-/* ========== File Descriptor Management ========== */
-
-static int alloc_fd(void) {
-    for (int i = 0; i < MAX_OPEN_FILES; i++) {
-        if (!fd_table[i].in_use) {
-            fd_table[i].in_use = true;
-            return i;
-        }
-    }
-    return -1;  /* No free file descriptors */
-}
-
-static void free_fd(int fd) {
-    if (fd >= 0 && fd < MAX_OPEN_FILES) {
-        fd_table[fd].in_use = false;
-        fd_table[fd].node = NULL;
-        fd_table[fd].offset = 0;
-        fd_table[fd].flags = 0;
-    }
-}
-
-/* ========== File Operations ========== */
-
-int open(const char *path, int flags, uint16_t perm) {
-    node_t *node = resolve_path(path);
+/**
+ * Open a file or directory
+ * @param path_p Path to file/directory
+ * @param flags Open flags
+ * @param perm Permissions if creating new file
+ * @return File descriptor on success, negative error code on failure
+ */
+int32_t open(const char *path_p, uint16_t flags, uint16_t perm) {
+    node_t *node_p = resolve_path(path_p);
 
     /* Handle O_CREAT */
-    if (node == NULL && (flags & O_CREAT)) {
-        /* Create new file */
-        char parent_path[256];
-        char child_name[MAX_NAME_LEN + 1];
-
-        if (split_path(path, parent_path, child_name) != 0) {
-            return -1;
+    if (node_p == NULL && ((flags & O_CREAT) != (uint16_t)0)) {
+        node_p = handle_o_creat(path_p, perm);
+        if (node_p == NULL) {
+            return (int32_t)LFS_ERR_NOT_FOUND;
         }
-
-        node_t *parent = resolve_path(parent_path);
-        if (parent == NULL || !IS_DIR(parent->perm)) {
-            return -1;
-        }
-
-        /* Check write permission on parent */
-        if (!check_permission(parent, PERM_USER_W)) {
-            return -1;
-        }
-
-        /* Create new file node */
-        node = alloc_node();
-        if (node == NULL) {
-            return -1;
-        }
-
-        node->name = name_to_u64(child_name);
-        node->perm = SET_FILE_TYPE(perm);
-        node->uid = fs_current_uid;
-        node->gid = fs_current_gid;
-        node->size = 0;
-        node->data.file.first_block = NULL;
-
-        timestamp_t now = get_current_time();
-        node->atime = now;
-        node->mtime = now;
-        node->ctime = now;
-
-        if (add_child(parent, node) != 0) {
-            free_node(node);
-            return -1;
-        }
-    } else if (node == NULL) {
-        return -1;  /* File not found */
+    } else if (node_p == NULL) {
+        return (int32_t)LFS_ERR_NOT_FOUND;
     }
 
     /* Check permissions */
-    if (flags & O_RDONLY || flags & O_RDWR) {
-        if (!check_permission(node, PERM_USER_R)) {
-            return -1;
+    if (((flags & O_RDONLY) != (uint16_t)0) || ((flags & O_RDWR) != (uint16_t)0)) {
+        if (!check_permission(node_p, PERM_USER_R)) {
+            return (int32_t)LFS_ERR_PERMISSION;
         }
     }
-    if (flags & O_WRONLY || flags & O_RDWR) {
-        if (!check_permission(node, PERM_USER_W)) {
-            return -1;
+    if (((flags & O_WRONLY) != (uint16_t)0) || ((flags & O_RDWR) != (uint16_t)0)) {
+        if (!check_permission(node_p, PERM_USER_W)) {
+            return (int32_t)LFS_ERR_PERMISSION;
         }
     }
 
     /* Allocate file descriptor */
-    int fd = alloc_fd();
-    if (fd < 0) {
-        return -1;
+    int32_t fd = alloc_fd();
+    if (fd < (int32_t)0) {
+        return (int32_t)LFS_ERR_NO_MEMORY;
     }
 
-    fd_table[fd].node = node;
+    fd_table[fd].node_p = node_p;
     fd_table[fd].flags = flags;
 
     /* Handle O_TRUNC */
-    if ((flags & O_TRUNC) && IS_FILE(node->perm)) {
-        /* Free all blocks */
-        file_block_t *block = node->data.file.first_block;
-        while (block != NULL) {
-            file_block_t *next = block->next;
-            free_block(block);
-            block = next;
-        }
-        node->data.file.first_block = NULL;
-        node->size = 0;
-        update_mtime(node);
+    if (((flags & O_TRUNC) != (uint16_t)0) && is_file(node_p->perm)) {
+        handle_o_trunc(node_p);
     }
 
     /* Handle O_APPEND */
-    if (flags & O_APPEND) {
-        fd_table[fd].offset = node->size;
+    if ((flags & O_APPEND) != (uint16_t)0) {
+        handle_o_append(fd, node_p);
     } else {
-        fd_table[fd].offset = 0;
+        fd_table[fd].offset = (uint32_t)0;
     }
 
     /* Update timestamps based on open mode */
-    if (flags & O_WRONLY || flags & O_RDWR) {
+    if (((flags & O_WRONLY) != (uint16_t)0) || ((flags & O_RDWR) != (uint16_t)0)) {
         /* Open file for writing: update atime + mtime + ctime */
-        update_atime(node);
-        update_mtime(node);
+        update_atime(node_p);
+        update_mtime(node_p);
     } else {
         /* Open file for reading: update atime only */
-        update_atime(node);
+        update_atime(node_p);
     }
 
     return fd;
 }
 
-int close(int fd) {
-    if (fd < 0 || fd >= MAX_OPEN_FILES || !fd_table[fd].in_use) {
-        return -1;
+/**
+ * Close a file or directory
+ * @param fd File descriptor
+ * @return LFS_OK on success, error code on failure
+ */
+lfs_status_e close(int32_t fd) {
+    if (fd < (int32_t)0 || fd >= (int32_t)LFS_CFG_MAX_OPEN_FILES || fd_table[fd].in_use == (uint16_t)0) {
+        return LFS_ERR_NOT_FOUND;
     }
 
     free_fd(fd);
-    return 0;
+    return LFS_OK;
 }
 
-ssize_t read(int fd, void *buf, size_t count) {
-    if (fd < 0 || fd >= MAX_OPEN_FILES || !fd_table[fd].in_use) {
-        return -1;
+/**
+ * Read data from a file
+ * @param fd File descriptor
+ * @param buf_p Buffer to read into
+ * @param count Number of bytes to read
+ * @return Number of bytes read, negative error code on failure
+ */
+int32_t read(int32_t fd, void *buf_p, uint32_t count) {
+    if (fd < (int32_t)0 || fd >= (int32_t)LFS_CFG_MAX_OPEN_FILES || fd_table[fd].in_use == (uint16_t)0) {
+        return (int32_t)LFS_ERR_NOT_FOUND;
     }
 
-    node_t *node = fd_table[fd].node;
-    if (node == NULL || IS_DIR(node->perm)) {
-        return -1;  /* Cannot read directory */
+    node_t *node_p = fd_table[fd].node_p;
+    if (node_p == NULL || is_dir(node_p->perm)) {
+        return (int32_t)LFS_ERR_INVALID_TYPE;
     }
 
     /* Check read permission */
-    if (!check_permission(node, PERM_USER_R)) {
-        return -1;
+    if (!check_permission(node_p, PERM_USER_R)) {
+        return (int32_t)LFS_ERR_PERMISSION;
     }
 
     uint32_t offset = fd_table[fd].offset;
-    uint8_t *dest = (uint8_t *)buf;
-    size_t bytes_read = 0;
+    uint8_t *dest_p = (uint8_t *)buf_p;
+    uint32_t bytes_read = (uint32_t)0;
 
     /* Read from chained blocks */
-    file_block_t *block = node->data.file.first_block;
-    uint32_t block_index = 0;
+    file_block_t *block_p = node_p->data.file.first_block_p;
+    uint32_t block_index = (uint32_t)0;
 
     /* Skip to starting block */
-    while (block != NULL && offset >= (block_index + 1) * BLOCK_SIZE) {
-        block = block->next;
+    while (block_p != NULL && offset >= (block_index + (uint32_t)1) * (uint32_t)LFS_CFG_BLOCK_SIZE) {
+        block_p = block_p->next_p;
         block_index++;
     }
 
     /* Read data */
-    while (block != NULL && bytes_read < count && offset < node->size) {
-        uint32_t block_offset = offset % BLOCK_SIZE;
-        uint32_t bytes_in_block = BLOCK_SIZE - block_offset;
+    while (block_p != NULL && bytes_read < count && offset < node_p->size) {
+        uint32_t block_offset = offset % (uint32_t)LFS_CFG_BLOCK_SIZE;
+        uint32_t bytes_in_block = (uint32_t)LFS_CFG_BLOCK_SIZE - block_offset;
         uint32_t bytes_to_read = count - bytes_read;
 
         if (bytes_to_read > bytes_in_block) {
             bytes_to_read = bytes_in_block;
         }
-        if (offset + bytes_to_read > node->size) {
-            bytes_to_read = node->size - offset;
+        if (offset + bytes_to_read > node_p->size) {
+            bytes_to_read = node_p->size - offset;
         }
 
-        memcpy(dest + bytes_read, block->data + block_offset, bytes_to_read);
+        memcpy(dest_p + bytes_read, block_p->data + block_offset, bytes_to_read);
         bytes_read += bytes_to_read;
         offset += bytes_to_read;
 
-        block = block->next;
+        block_p = block_p->next_p;
     }
 
     fd_table[fd].offset = offset;
-    update_atime(node);
+    update_atime(node_p);
 
-    return bytes_read;
+    return (int32_t)bytes_read;
 }
 
-ssize_t write(int fd, const void *buf, size_t count) {
-    if (fd < 0 || fd >= MAX_OPEN_FILES || !fd_table[fd].in_use) {
-        return -1;
+/**
+ * Write data to a file
+ * @param fd File descriptor
+ * @param buf_p Buffer to write from
+ * @param count Number of bytes to write
+ * @return Number of bytes written, negative error code on failure
+ */
+int32_t write(int32_t fd, const void *buf_p, uint32_t count) {
+    if (fd < (int32_t)0 || fd >= (int32_t)LFS_CFG_MAX_OPEN_FILES || fd_table[fd].in_use == (uint16_t)0) {
+        return (int32_t)LFS_ERR_NOT_FOUND;
     }
 
-    node_t *node = fd_table[fd].node;
-    if (node == NULL || IS_DIR(node->perm)) {
-        return -1;  /* Cannot write to directory */
+    node_t *node_p = fd_table[fd].node_p;
+    if (node_p == NULL || is_dir(node_p->perm)) {
+        return (int32_t)LFS_ERR_INVALID_TYPE;
     }
 
     /* Check write permission */
-    if (!check_permission(node, PERM_USER_W)) {
-        return -1;
+    if (!check_permission(node_p, PERM_USER_W)) {
+        return (int32_t)LFS_ERR_PERMISSION;
     }
 
     uint32_t offset = fd_table[fd].offset;
-    const uint8_t *src = (const uint8_t *)buf;
-    size_t bytes_written = 0;
+    const uint8_t *src_p = (const uint8_t *)buf_p;
+    uint32_t bytes_written = (uint32_t)0;
 
     /* Navigate to starting block */
-    file_block_t **block_ptr = &node->data.file.first_block;
-    uint32_t block_index = 0;
+    file_block_t **block_pp = &node_p->data.file.first_block_p;
+    uint32_t block_index = (uint32_t)0;
 
     /* Find or create blocks as needed */
     while (bytes_written < count) {
-        uint32_t target_block = offset / BLOCK_SIZE;
+        uint32_t target_block = offset / (uint32_t)LFS_CFG_BLOCK_SIZE;
 
         /* Navigate to target block, creating if necessary */
         while (block_index < target_block) {
-            if (*block_ptr == NULL) {
-                *block_ptr = alloc_block();
-                if (*block_ptr == NULL) {
+            if (*block_pp == NULL) {
+                *block_pp = alloc_block();
+                if (*block_pp == NULL) {
                     break;  /* Out of memory */
                 }
             }
-            block_ptr = &(*block_ptr)->next;
+            block_pp = &(*block_pp)->next_p;
             block_index++;
         }
 
         /* Ensure current block exists */
-        if (*block_ptr == NULL) {
-            *block_ptr = alloc_block();
-            if (*block_ptr == NULL) {
+        if (*block_pp == NULL) {
+            *block_pp = alloc_block();
+            if (*block_pp == NULL) {
                 break;  /* Out of memory */
             }
         }
 
         /* Write to current block */
-        uint32_t block_offset = offset % BLOCK_SIZE;
-        uint32_t bytes_in_block = BLOCK_SIZE - block_offset;
+        uint32_t block_offset = offset % (uint32_t)LFS_CFG_BLOCK_SIZE;
+        uint32_t bytes_in_block = (uint32_t)LFS_CFG_BLOCK_SIZE - block_offset;
         uint32_t bytes_to_write = count - bytes_written;
 
         if (bytes_to_write > bytes_in_block) {
             bytes_to_write = bytes_in_block;
         }
 
-        memcpy((*block_ptr)->data + block_offset, src + bytes_written, bytes_to_write);
+        memcpy((*block_pp)->data + block_offset, src_p + bytes_written, bytes_to_write);
         bytes_written += bytes_to_write;
         offset += bytes_to_write;
 
-        block_ptr = &(*block_ptr)->next;
+        block_pp = &(*block_pp)->next_p;
         block_index++;
     }
 
     /* Update file size if we wrote past end */
-    if (offset > node->size) {
-        node->size = offset;
+    if (offset > node_p->size) {
+        node_p->size = offset;
     }
 
     fd_table[fd].offset = offset;
-    update_atime(node);
-    update_mtime(node);
+    update_atime(node_p);
+    update_mtime(node_p);
 
-    return bytes_written;
+    return (int32_t)bytes_written;
 }
 
-off_t seek(int fd, off_t offset, int whence) {
-    if (fd < 0 || fd >= MAX_OPEN_FILES || !fd_table[fd].in_use) {
-        return -1;
+/**
+ * Move file position
+ * @param fd File descriptor
+ * @param offset Offset to seek to
+ * @param whence LFS_SEEK_SET, LFS_SEEK_CUR, or LFS_SEEK_END
+ * @return New file position, negative error code on failure
+ */
+int32_t seek(int32_t fd, int32_t offset, seek_whence_e whence) {
+    if (fd < (int32_t)0 || fd >= (int32_t)LFS_CFG_MAX_OPEN_FILES || fd_table[fd].in_use == (uint16_t)0) {
+        return (int32_t)LFS_ERR_NOT_FOUND;
     }
 
-    node_t *node = fd_table[fd].node;
-    if (node == NULL) {
-        return -1;
+    node_t *node_p = fd_table[fd].node_p;
+    if (node_p == NULL) {
+        return (int32_t)LFS_ERR_NULL_PTR;
     }
 
-    uint32_t new_offset;
+    int32_t new_offset;
 
     switch (whence) {
-        case SEEK_SET:
+        case LFS_SEEK_SET:
             new_offset = offset;
             break;
-        case SEEK_CUR:
-            new_offset = fd_table[fd].offset + offset;
+        case LFS_SEEK_CUR:
+            new_offset = (int32_t)fd_table[fd].offset + offset;
             break;
-        case SEEK_END:
-            new_offset = node->size + offset;
+        case LFS_SEEK_END:
+            new_offset = (int32_t)node_p->size + offset;
             break;
         default:
-            return -1;
+            return (int32_t)LFS_ERR_NOT_FOUND;
     }
 
-    fd_table[fd].offset = new_offset;
+    /* Ensure non-negative offset */
+    if (new_offset < (int32_t)0) {
+        new_offset = (int32_t)0;
+    }
+
+    fd_table[fd].offset = (uint32_t)new_offset;
     return new_offset;
 }
 
-int lfs_rewind(int fd) {
-    if (fd < 0 || fd >= MAX_OPEN_FILES || !fd_table[fd].in_use) {
-        return -1;
+/**
+ * Reset file pointer to beginning
+ * @param fd File descriptor
+ * @return LFS_OK on success, error code on failure
+ */
+lfs_status_e lfs_rewind(int32_t fd) {
+    if (fd < (int32_t)0 || fd >= (int32_t)LFS_CFG_MAX_OPEN_FILES || fd_table[fd].in_use == (uint16_t)0) {
+        return LFS_ERR_NOT_FOUND;
     }
 
-    fd_table[fd].offset = 0;
-    return 0;
+    fd_table[fd].offset = (uint32_t)0;
+    return LFS_OK;
 }
 
-int ioctl(int fd, unsigned long request, void *arg) {
-    /* Hook for future implementation */
+/**
+ * I/O control
+ * @param fd File descriptor
+ * @param request Request code
+ * @param arg_p Argument
+ * @return LFS_OK on success, error code on failure
+ */
+lfs_status_e ioctl(int32_t fd, uint32_t request, void *arg_p) {
+    #if LFS_CFG_THREAD_SAFE
+    /* Handle lock control requests */
+    if (request == (uint32_t)IOCTL_ENABLE_LOCK) {
+        lfs_runtime_lock_enabled = (uint16_t)1;
+        return LFS_OK;
+    } else if (request == (uint32_t)IOCTL_DISABLE_LOCK) {
+        lfs_runtime_lock_enabled = (uint16_t)0;
+        return LFS_OK;
+    }
+    #endif
+
+    /* Suppress unused parameter warnings */
     (void)fd;
     (void)request;
-    (void)arg;
-    return -1;
+    (void)arg_p;
+
+    return LFS_ERR_NOT_FOUND;
 }
 
-/* ========== Directory Operations ========== */
+/**
+ * Create a directory
+ * @param path_p Directory path
+ * @param perm Permissions for new directory
+ * @return LFS_OK on success, error code on failure
+ */
+lfs_status_e mkdir(const char *path_p, uint16_t perm) {
+    char parent_path[LFS_CFG_MAX_PATH_LEN];
+    char child_name[sizeof(uint64_t) + 1];
 
-int mkdir(const char *path, uint16_t perm) {
-    char parent_path[256];
-    char child_name[MAX_NAME_LEN + 1];
-
-    if (split_path(path, parent_path, child_name) != 0) {
-        return -1;
+    if (split_path(path_p, parent_path, child_name) != LFS_OK) {
+        return LFS_ERR_NOT_FOUND;
     }
 
-    node_t *parent = resolve_path(parent_path);
-    if (parent == NULL || !IS_DIR(parent->perm)) {
-        return -1;
+    node_t *parent_p = resolve_path(parent_path);
+    if (parent_p == NULL || !is_dir(parent_p->perm)) {
+        return LFS_ERR_NOT_FOUND;
     }
 
     /* Check write permission on parent */
-    if (!check_permission(parent, PERM_USER_W)) {
-        return -1;
+    if (!check_permission(parent_p, PERM_USER_W)) {
+        return LFS_ERR_PERMISSION;
     }
 
     /* Check if already exists */
     uint64_t name = name_to_u64(child_name);
-    if (find_child(parent, name) != NULL) {
-        return -1;  /* Already exists */
+    if (find_child(parent_p, name) != NULL) {
+        return LFS_ERR_ALREADY_EXISTS;
     }
 
     /* Create new directory */
-    node_t *dir = alloc_node();
-    if (dir == NULL) {
-        return -1;
+    node_t *dir_p = alloc_node();
+    if (dir_p == NULL) {
+        return LFS_ERR_NO_MEMORY;
     }
 
-    dir->name = name;
-    dir->perm = SET_DIR_TYPE(perm);
-    dir->uid = fs_current_uid;
-    dir->gid = fs_current_gid;
-    dir->size = 0;
-    dir->data.dir.first_subdir = NULL;
-    dir->data.dir.first_file = NULL;
+    dir_p->name = name;
+    dir_p->perm = set_dir_type(perm);
+    dir_p->uid = get_fs_current_uid();
+    dir_p->gid = get_fs_current_gid();
+    dir_p->size = (uint32_t)0;
+    dir_p->data.dir.first_subdir_p = NULL;
+    dir_p->data.dir.first_file_p = NULL;
 
     timestamp_t now = get_current_time();
-    dir->atime = now;
-    dir->mtime = now;
-    dir->ctime = now;
+    dir_p->atime = now;
+    dir_p->mtime = now;
+    dir_p->ctime = now;
 
-    if (add_child(parent, dir) != 0) {
-        free_node(dir);
-        return -1;
+    if (add_child(parent_p, dir_p) != LFS_OK) {
+        free_node(dir_p);
+        return LFS_ERR_ALREADY_EXISTS;
     }
 
-    return 0;
+    return LFS_OK;
 }
 
-int chdir(const char *path) {
-    node_t *dir = resolve_path(path);
-    if (dir == NULL || !IS_DIR(dir->perm)) {
-        return -1;
+/**
+ * Change current working directory
+ * @param path_p Directory path
+ * @return Pointer to new cwd node on success, NULL on failure
+ */
+node_t *chdir(const char *path_p) {
+    node_t *dir_p = resolve_path(path_p);
+    if (dir_p == NULL || !is_dir(dir_p->perm)) {
+        return NULL;
     }
 
     /* Check execute permission */
-    if (!check_permission(dir, PERM_USER_X)) {
-        return -1;
-    }
-
-    fs_cwd = dir;
-    update_atime(dir);
-
-    return 0;
-}
-
-char *getcwd(char *buf, size_t size) {
-    if (buf == NULL || size == 0) {
+    if (!check_permission(dir_p, PERM_USER_X)) {
         return NULL;
     }
 
-    /* Build path from root to cwd */
-    if (fs_cwd == fs_root) {
-        if (size < 2) return NULL;
-        strcpy(buf, "/");
-        return buf;
-    }
+    set_fs_cwd(dir_p);
+    update_atime(dir_p);
 
-    /* Build path by traversing up to root */
-    char temp[256];
-    char result[256];
-    result[0] = '\0';
-
-    node_t *current = fs_cwd;
-    while (current != fs_root && current != NULL) {
-        char name_str[MAX_NAME_LEN + 1];
-        u64_to_name(current->name, name_str, sizeof(name_str));
-
-        snprintf(temp, sizeof(temp), "/%s%s", name_str, result);
-        strcpy(result, temp);
-
-        current = current->parent;
-    }
-
-    if (strlen(result) >= size) {
-        return NULL;
-    }
-
-    strcpy(buf, result);
-    return buf;
+    return dir_p;
 }
 
-/* ========== File/Directory Manipulation ========== */
-
-static int copy_node(node_t *src, node_t *dest_parent, const char *dest_name);
-
-static int copy_file(node_t *src, node_t *dest_parent, const char *dest_name) {
-    /* Create new file */
-    node_t *dest = alloc_node();
-    if (dest == NULL) {
-        return -1;
-    }
-
-    dest->name = name_to_u64(dest_name);
-    dest->perm = src->perm;
-    dest->uid = fs_current_uid;
-    dest->gid = fs_current_gid;
-    dest->size = src->size;
-    dest->data.file.first_block = NULL;
-
-    timestamp_t now = get_current_time();
-    dest->atime = now;
-    dest->mtime = now;
-    dest->ctime = now;
-
-    /* Copy file data */
-    file_block_t *src_block = src->data.file.first_block;
-    file_block_t **dest_block_ptr = &dest->data.file.first_block;
-
-    while (src_block != NULL) {
-        *dest_block_ptr = alloc_block();
-        if (*dest_block_ptr == NULL) {
-            free_node(dest);
-            return -1;
-        }
-
-        memcpy((*dest_block_ptr)->data, src_block->data, BLOCK_SIZE);
-        dest_block_ptr = &(*dest_block_ptr)->next;
-        src_block = src_block->next;
-    }
-
-    if (add_child(dest_parent, dest) != 0) {
-        free_node(dest);
-        return -1;
-    }
-
-    return 0;
+/**
+ * Get current working directory
+ * @return Pointer to current working directory node
+ */
+node_t *getcwd(void) {
+    return get_fs_cwd();
 }
 
-static int copy_dir(node_t *src, node_t *dest_parent, const char *dest_name) {
-    /* Create new directory */
-    node_t *dest = alloc_node();
-    if (dest == NULL) {
-        return -1;
-    }
-
-    dest->name = name_to_u64(dest_name);
-    dest->perm = src->perm;
-    dest->uid = fs_current_uid;
-    dest->gid = fs_current_gid;
-    dest->size = 0;
-    dest->data.dir.first_subdir = NULL;
-    dest->data.dir.first_file = NULL;
-
-    timestamp_t now = get_current_time();
-    dest->atime = now;
-    dest->mtime = now;
-    dest->ctime = now;
-
-    if (add_child(dest_parent, dest) != 0) {
-        free_node(dest);
-        return -1;
-    }
-
-    /* Recursively copy subdirectories */
-    node_t *child = src->data.dir.first_subdir;
-    while (child != NULL) {
-        char child_name[MAX_NAME_LEN + 1];
-        u64_to_name(child->name, child_name, sizeof(child_name));
-
-        if (copy_node(child, dest, child_name) != 0) {
-            return -1;
-        }
-
-        child = child->next_sibling;
-    }
-
-    /* Recursively copy files */
-    child = src->data.dir.first_file;
-    while (child != NULL) {
-        char child_name[MAX_NAME_LEN + 1];
-        u64_to_name(child->name, child_name, sizeof(child_name));
-
-        if (copy_node(child, dest, child_name) != 0) {
-            return -1;
-        }
-
-        child = child->next_sibling;
-    }
-
-    return 0;
-}
-
-static int copy_node(node_t *src, node_t *dest_parent, const char *dest_name) {
-    if (IS_DIR(src->perm)) {
-        return copy_dir(src, dest_parent, dest_name);
-    } else {
-        return copy_file(src, dest_parent, dest_name);
-    }
-}
-
-int copy(const char *src_path, const char *dest_path) {
-    node_t *src = resolve_path(src_path);
-    if (src == NULL) {
-        return -1;
+/**
+ * Copy file or directory
+ * @param src_p Source path
+ * @param dest_p Destination path
+ * @return LFS_OK on success, error code on failure
+ */
+lfs_status_e copy(const char *src_p, const char *dest_p) {
+    node_t *src_node_p = resolve_path(src_p);
+    if (src_node_p == NULL) {
+        return LFS_ERR_NOT_FOUND;
     }
 
     /* Check read permission on source */
-    if (!check_permission(src, PERM_USER_R)) {
-        return -1;
+    if (!check_permission(src_node_p, PERM_USER_R)) {
+        return LFS_ERR_PERMISSION;
     }
 
-    char parent_path[256];
-    char child_name[MAX_NAME_LEN + 1];
+    char parent_path[LFS_CFG_MAX_PATH_LEN];
+    char child_name[sizeof(uint64_t) + 1];
 
-    if (split_path(dest_path, parent_path, child_name) != 0) {
-        return -1;
+    if (split_path(dest_p, parent_path, child_name) != LFS_OK) {
+        return LFS_ERR_NOT_FOUND;
     }
 
-    node_t *dest_parent = resolve_path(parent_path);
-    if (dest_parent == NULL || !IS_DIR(dest_parent->perm)) {
-        return -1;
+    node_t *dest_parent_p = resolve_path(parent_path);
+    if (dest_parent_p == NULL || !is_dir(dest_parent_p->perm)) {
+        return LFS_ERR_NOT_FOUND;
     }
 
     /* Check write permission on destination parent */
-    if (!check_permission(dest_parent, PERM_USER_W)) {
-        return -1;
+    if (!check_permission(dest_parent_p, PERM_USER_W)) {
+        return LFS_ERR_PERMISSION;
     }
 
-    /* Update source ctime per spec: "Copy file/directory" updates ctime */
-    update_ctime(src);
+    /* Update source ctime per spec */
+    update_ctime(src_node_p);
 
-    return copy_node(src, dest_parent, child_name);
+    return copy_node(src_node_p, dest_parent_p, child_name);
 }
 
-int move(const char *src_path, const char *dest_path) {
+/**
+ * Move/rename file or directory
+ * @param src_p Source path
+ * @param dest_p Destination path
+ * @return LFS_OK on success, error code on failure
+ */
+lfs_status_e move(const char *src_p, const char *dest_p) {
     /* Copy then remove */
-    if (copy(src_path, dest_path) != 0) {
-        return -1;
+    lfs_status_e result = copy(src_p, dest_p);
+    if (result != LFS_OK) {
+        return result;
     }
 
-    if (rm(src_path) != 0) {
-        return -1;
+    result = rm(src_p);
+    if (result != LFS_OK) {
+        return result;
     }
 
-    return 0;
+    return LFS_OK;
 }
 
-static int rm_recursive(node_t *node) {
-    if (IS_DIR(node->perm)) {
-        /* Remove all subdirectories */
-        while (node->data.dir.first_subdir != NULL) {
-            node_t *child = node->data.dir.first_subdir;
-            if (rm_recursive(child) != 0) {
-                return -1;
-            }
-        }
-
-        /* Remove all files */
-        while (node->data.dir.first_file != NULL) {
-            node_t *child = node->data.dir.first_file;
-            if (rm_recursive(child) != 0) {
-                return -1;
-            }
-        }
+/**
+ * Remove file or directory
+ * @param path_p Path to remove
+ * @return LFS_OK on success, error code on failure
+ */
+lfs_status_e rm(const char *path_p) {
+    node_t *node_p = resolve_path(path_p);
+    if (node_p == NULL) {
+        return LFS_ERR_NOT_FOUND;
     }
 
-    /* Remove from parent */
-    if (node->parent != NULL) {
-        remove_child(node->parent, node);
-    }
-
-    /* Free the node */
-    free_node(node);
-
-    return 0;
-}
-
-int rm(const char *path) {
-    node_t *node = resolve_path(path);
-    if (node == NULL) {
-        return -1;
-    }
-
-    if (node == fs_root) {
-        return -1;  /* Cannot remove root */
+    if (node_p == get_fs_root()) {
+        return LFS_ERR_PERMISSION;
     }
 
     /* Check write permission on parent */
-    if (node->parent != NULL && !check_permission(node->parent, PERM_USER_W)) {
-        return -1;
+    if (node_p->parent_p != NULL && !check_permission(node_p->parent_p, PERM_USER_W)) {
+        return LFS_ERR_PERMISSION;
     }
 
-    return rm_recursive(node);
+    return rm_recursive(node_p);
 }
 
-int rename(const char *oldpath, const char *newpath) {
-    node_t *node = resolve_path(oldpath);
-    if (node == NULL) {
-        return -1;
+/**
+ * Rename file or directory
+ * @param oldpath_p Old path
+ * @param newpath_p New path
+ * @return LFS_OK on success, error code on failure
+ */
+lfs_status_e lfs_rename(const char *oldpath_p, const char *newpath_p) {
+    node_t *node_p = resolve_path(oldpath_p);
+    if (node_p == NULL) {
+        return LFS_ERR_NOT_FOUND;
     }
 
-    char parent_path[256];
-    char new_name[MAX_NAME_LEN + 1];
+    char parent_path[LFS_CFG_MAX_PATH_LEN];
+    char new_name[sizeof(uint64_t) + 1];
 
-    if (split_path(newpath, parent_path, new_name) != 0) {
-        return -1;
+    if (split_path(newpath_p, parent_path, new_name) != LFS_OK) {
+        return LFS_ERR_NOT_FOUND;
     }
 
-    node_t *new_parent = resolve_path(parent_path);
-    if (new_parent == NULL || !IS_DIR(new_parent->perm)) {
-        return -1;
+    node_t *new_parent_p = resolve_path(parent_path);
+    if (new_parent_p == NULL || !is_dir(new_parent_p->perm)) {
+        return LFS_ERR_NOT_FOUND;
     }
 
     /* Check permissions */
-    if (node->parent != NULL && !check_permission(node->parent, PERM_USER_W)) {
-        return -1;
+    if (node_p->parent_p != NULL && !check_permission(node_p->parent_p, PERM_USER_W)) {
+        return LFS_ERR_PERMISSION;
     }
-    if (!check_permission(new_parent, PERM_USER_W)) {
-        return -1;
+    if (!check_permission(new_parent_p, PERM_USER_W)) {
+        return LFS_ERR_PERMISSION;
     }
 
     /* Remove from old parent */
-    if (node->parent != NULL) {
-        remove_child(node->parent, node);
+    if (node_p->parent_p != NULL) {
+        remove_child(node_p->parent_p, node_p);
     }
 
     /* Update name */
-    node->name = name_to_u64(new_name);
-    update_ctime(node);
+    node_p->name = name_to_u64(new_name);
+    update_ctime(node_p);
 
     /* Add to new parent */
-    return add_child(new_parent, node);
+    return add_child(new_parent_p, node_p);
 }
 
-/* ========== Metadata Operations ========== */
-
-int stat(const char *path, stat_t *statbuf) {
-    if (statbuf == NULL) {
-        return -1;
+/**
+ * Get file/directory metadata
+ * @param path_p Path to file/directory
+ * @param statbuf_p Buffer to store metadata
+ * @return LFS_OK on success, error code on failure
+ */
+lfs_status_e stat(const char *path_p, stat_t *statbuf_p) {
+    if (statbuf_p == NULL) {
+        return LFS_ERR_NULL_PTR;
     }
 
-    node_t *node = resolve_path(path);
-    if (node == NULL) {
-        return -1;
+    node_t *node_p = resolve_path(path_p);
+    if (node_p == NULL) {
+        return LFS_ERR_NOT_FOUND;
     }
 
-    statbuf->name = node->name;
-    statbuf->perm = node->perm;
-    statbuf->uid = node->uid;
-    statbuf->gid = node->gid;
-    statbuf->size = node->size;
-    statbuf->atime = node->atime;
-    statbuf->mtime = node->mtime;
-    statbuf->ctime = node->ctime;
+    statbuf_p->name = node_p->name;
+    statbuf_p->perm = node_p->perm;
+    statbuf_p->uid = node_p->uid;
+    statbuf_p->gid = node_p->gid;
+    statbuf_p->size = node_p->size;
+    statbuf_p->atime = node_p->atime;
+    statbuf_p->mtime = node_p->mtime;
+    statbuf_p->ctime = node_p->ctime;
 
-    update_atime(node);
+    update_atime(node_p);
 
-    return 0;
+    return LFS_OK;
 }
 
-int truncate(const char *path, uint32_t length) {
-    node_t *node = resolve_path(path);
-    if (node == NULL || IS_DIR(node->perm)) {
-        return -1;
+/**
+ * Truncate file to specified size
+ * @param path_p Path to file
+ * @param length New file size
+ * @return LFS_OK on success, error code on failure
+ */
+lfs_status_e truncate(const char *path_p, uint32_t length) {
+    node_t *node_p = resolve_path(path_p);
+    if (node_p == NULL || is_dir(node_p->perm)) {
+        return LFS_ERR_NOT_FOUND;
     }
 
     /* Check write permission */
-    if (!check_permission(node, PERM_USER_W)) {
-        return -1;
+    if (!check_permission(node_p, PERM_USER_W)) {
+        return LFS_ERR_PERMISSION;
     }
 
-    if (length < node->size) {
+    if (length < node_p->size) {
         /* Shrink file - free blocks beyond new size */
-        uint32_t blocks_needed = (length + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        file_block_t *block = node->data.file.first_block;
-        file_block_t *prev = NULL;
+        uint32_t blocks_needed = (length + (uint32_t)LFS_CFG_BLOCK_SIZE - (uint32_t)1) / (uint32_t)LFS_CFG_BLOCK_SIZE;
+        file_block_t *block_p = node_p->data.file.first_block_p;
+        file_block_t *prev_p = NULL;
 
-        for (uint32_t i = 0; i < blocks_needed && block != NULL; i++) {
-            prev = block;
-            block = block->next;
+        for (uint32_t i = (uint32_t)0; i < blocks_needed && block_p != NULL; i++) {
+            prev_p = block_p;
+            block_p = block_p->next_p;
         }
 
         /* Free remaining blocks */
-        if (prev != NULL) {
-            prev->next = NULL;
+        if (prev_p != NULL) {
+            prev_p->next_p = NULL;
         } else {
-            node->data.file.first_block = NULL;
+            node_p->data.file.first_block_p = NULL;
         }
 
-        while (block != NULL) {
-            file_block_t *next = block->next;
-            free_block(block);
-            block = next;
+        while (block_p != NULL) {
+            file_block_t *next_p = block_p->next_p;
+            free_block(block_p);
+            block_p = next_p;
         }
-    } else if (length > node->size) {
+    } else if (length > node_p->size) {
         /* Expand file - allocate new blocks */
-        uint32_t blocks_needed = (length + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        file_block_t **block_ptr = &node->data.file.first_block;
+        uint32_t blocks_needed = (length + (uint32_t)LFS_CFG_BLOCK_SIZE - (uint32_t)1) / (uint32_t)LFS_CFG_BLOCK_SIZE;
+        file_block_t **block_pp = &node_p->data.file.first_block_p;
 
-        for (uint32_t i = 0; i < blocks_needed; i++) {
-            if (*block_ptr == NULL) {
-                *block_ptr = alloc_block();
-                if (*block_ptr == NULL) {
-                    return -1;  /* Out of memory */
+        for (uint32_t i = (uint32_t)0; i < blocks_needed; i++) {
+            if (*block_pp == NULL) {
+                *block_pp = alloc_block();
+                if (*block_pp == NULL) {
+                    return LFS_ERR_NO_MEMORY;
                 }
             }
-            block_ptr = &(*block_ptr)->next;
+            block_pp = &(*block_pp)->next_p;
         }
     }
 
-    node->size = length;
-    update_mtime(node);
+    node_p->size = length;
+    update_mtime(node_p);
 
-    return 0;
+    return LFS_OK;
 }
 
-/* ========== Permission/Ownership Operations ========== */
-
-int chmod(const char *path, uint16_t perm) {
-    node_t *node = resolve_path(path);
-    if (node == NULL) {
-        return -1;
+/**
+ * Change file/directory permissions
+ * @param path_p Path to file/directory
+ * @param perm New permissions
+ * @return LFS_OK on success, error code on failure
+ */
+lfs_status_e chmod(const char *path_p, uint16_t perm) {
+    node_t *node_p = resolve_path(path_p);
+    if (node_p == NULL) {
+        return LFS_ERR_NOT_FOUND;
     }
 
     /* Only owner or root can change permissions */
-    if (fs_current_uid != 0 && fs_current_uid != node->uid) {
-        return -1;
+    uint8_t current_uid = get_fs_current_uid();
+    if (current_uid != (uint8_t)0 && current_uid != node_p->uid) {
+        return LFS_ERR_PERMISSION;
     }
 
     /* Preserve type bit */
-    uint16_t type_bit = node->perm & PERM_TYPE_MASK;
-    node->perm = (perm & ~PERM_TYPE_MASK) | type_bit;
-    update_ctime(node);
+    uint16_t type_bit = node_p->perm & PERM_TYPE_MASK;
+    node_p->perm = (perm & (uint16_t)~PERM_TYPE_MASK) | type_bit;
+    update_ctime(node_p);
 
-    return 0;
+    return LFS_OK;
 }
 
-int chown(const char *path, uint8_t uid, uint8_t gid) {
-    node_t *node = resolve_path(path);
-    if (node == NULL) {
-        return -1;
+/**
+ * Change file/directory ownership
+ * @param path_p Path to file/directory
+ * @param uid New owner UID
+ * @param gid New owner GID
+ * @return LFS_OK on success, error code on failure
+ */
+lfs_status_e chown(const char *path_p, uint8_t uid, uint8_t gid) {
+    node_t *node_p = resolve_path(path_p);
+    if (node_p == NULL) {
+        return LFS_ERR_NOT_FOUND;
     }
 
     /* Only root can change ownership */
-    if (fs_current_uid != 0) {
-        return -1;
+    if (get_fs_current_uid() != (uint8_t)0) {
+        return LFS_ERR_PERMISSION;
     }
 
-    node->uid = uid;
-    node->gid = gid;
-    update_ctime(node);
+    node_p->uid = uid;
+    node_p->gid = gid;
+    update_ctime(node_p);
 
-    return 0;
+    return LFS_OK;
 }
 
-/* ========== User Management ========== */
-
-int chusr(uint8_t uid, uint8_t gid) {
+/**
+ * Switch active user
+ * @param uid User ID
+ * @param gid Group ID
+ * @return LFS_OK on success, error code on failure
+ */
+lfs_status_e chusr(uint8_t uid, uint8_t gid) {
     /* Check if user exists */
-    if (!user_table[uid].in_use) {
-        return -1;
+    if (user_table[uid].in_use == (uint16_t)0) {
+        return LFS_ERR_NOT_FOUND;
     }
 
-    fs_current_uid = uid;
-    fs_current_gid = gid;
+    set_fs_current_uid(uid);
+    set_fs_current_gid(gid);
 
-    return 0;
+    return LFS_OK;
 }
 
-int addusr(uint8_t uid, uint8_t gid) {
+/**
+ * Add a user to the system
+ * @param uid User ID
+ * @param gid Group ID
+ * @return LFS_OK on success, error code on failure
+ */
+lfs_status_e addusr(uint8_t uid, uint8_t gid) {
     /* Only root can add users */
-    if (fs_current_uid != 0) {
-        return -1;
+    if (get_fs_current_uid() != (uint8_t)0) {
+        return LFS_ERR_PERMISSION;
     }
 
-    /* uid is uint8_t (0-255), always < MAX_USERS (256) */
-
-    if (user_table[uid].in_use) {
-        return -1;  /* User already exists */
+    if (user_table[uid].in_use != (uint16_t)0) {
+        return LFS_ERR_ALREADY_EXISTS;
     }
 
     user_table[uid].uid = uid;
     user_table[uid].gid = gid;
-    user_table[uid].in_use = true;
+    user_table[uid].in_use = (uint16_t)1;
 
-    return 0;
+    return LFS_OK;
 }
 
-int delusr(uint8_t uid) {
+/**
+ * Delete a user from the system
+ * @param uid User ID
+ * @return LFS_OK on success, error code on failure
+ */
+lfs_status_e delusr(uint8_t uid) {
     /* Only root can delete users */
-    if (fs_current_uid != 0) {
-        return -1;
+    if (get_fs_current_uid() != (uint8_t)0) {
+        return LFS_ERR_PERMISSION;
     }
 
-    if (uid == 0) {
-        return -1;  /* Cannot delete root */
+    if (uid == (uint8_t)0) {
+        return LFS_ERR_PERMISSION;
     }
 
-    /* uid is uint8_t (0-255), always < MAX_USERS (256) */
-    if (!user_table[uid].in_use) {
-        return -1;
+    if (user_table[uid].in_use == (uint16_t)0) {
+        return LFS_ERR_NOT_FOUND;
     }
 
-    user_table[uid].in_use = false;
+    user_table[uid].in_use = (uint16_t)0;
 
-    return 0;
+    return LFS_OK;
 }

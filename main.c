@@ -8,10 +8,74 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdbool.h>
 #include "source/lfs_api.h"
 #include "source/fs_node.h"
 
 #define MAX_INPUT 256
+
+/**
+ * @brief Build path string from node tree
+ * @param node Node to build path from
+ * @param buf Buffer to store path
+ * @param size Buffer size
+ * @return Pointer to buf on success, NULL on error
+ */
+static char *build_path_string(node_t *node, char *buf, size_t size) {
+    if (node == NULL || buf == NULL || size == 0) {
+        return NULL;
+    }
+
+    /* Build path by walking up the tree */
+    char temp[256];
+    temp[0] = '\0';
+
+    node_t *current = node;
+    while (current != NULL) {
+        if (current->parent_p == NULL) {
+            /* Root node */
+            if (temp[0] == '\0') {
+                strncpy(buf, "/", size);
+            } else {
+                snprintf(buf, size, "/%s", temp);
+            }
+            return buf;
+        }
+
+        /* Convert name and prepend to path */
+        char name[9];
+        u64_to_name(current->name, name, sizeof(name));
+
+        if (temp[0] == '\0') {
+            strncpy(temp, name, sizeof(temp) - 1);
+            temp[sizeof(temp) - 1] = '\0';
+        } else {
+            char prev[256];
+            strncpy(prev, temp, sizeof(prev) - 1);
+            prev[sizeof(prev) - 1] = '\0';
+            /* Ensure we have space for name + "/" + prev + null */
+            size_t name_len = strlen(name);
+            size_t prev_len = strlen(prev);
+            if (name_len + 1 + prev_len + 1 < sizeof(temp)) {
+                /* Manual string concatenation to avoid snprintf truncation warning */
+                size_t pos = 0;
+                strcpy(temp, name);
+                pos = name_len;
+                temp[pos++] = '/';
+                strcpy(temp + pos, prev);
+            } else {
+                strncpy(temp, "...", sizeof(temp) - 1);
+                temp[sizeof(temp) - 1] = '\0';
+            }
+        }
+
+        current = current->parent_p;
+    }
+
+    strncpy(buf, temp, size - 1);
+    buf[size - 1] = '\0';
+    return buf;
+}
 
 void print_separator(void) {
     printf("========================================\n");
@@ -54,32 +118,33 @@ void show_menu(void) {
 
 void cmd_ls(void) {
     char cwd[256];
-    getcwd(cwd, sizeof(cwd));
+    node_t *cwd_node = getcwd();
+    build_path_string(cwd_node, cwd, sizeof(cwd));
     printf("\nDirectory: %s\n", cwd);
     printf("Contents:\n");
 
-    node_t *dir = fs_cwd;
-    if (!IS_DIR(dir->perm)) {
+    node_t *dir = get_fs_cwd();
+    if (!is_dir(dir->perm)) {
         printf("Error: Not a directory\n");
         return;
     }
 
     /* List subdirectories */
-    node_t *child = dir->data.dir.first_subdir;
+    node_t *child = dir->data.dir.first_subdir_p;
     while (child != NULL) {
-        char name[MAX_NAME_LEN + 1];
+        char name[9];
         u64_to_name(child->name, name, sizeof(name));
         printf("  d %s/\n", name);
-        child = child->next_sibling;
+        child = child->next_sibling_p;
     }
 
     /* List files */
-    child = dir->data.dir.first_file;
+    child = dir->data.dir.first_file_p;
     while (child != NULL) {
-        char name[MAX_NAME_LEN + 1];
+        char name[9];
         u64_to_name(child->name, name, sizeof(name));
         printf("  - %s (%u bytes)\n", name, child->size);
-        child = child->next_sibling;
+        child = child->next_sibling_p;
     }
 }
 
@@ -89,7 +154,7 @@ void cmd_mkdir(void) {
     if (fgets(name, sizeof(name), stdin) == NULL) return;
     name[strcspn(name, "\n")] = 0;
 
-    if (mkdir(name, PERM_755) == 0) {
+    if (mkdir(name, PERM_755) == LFS_OK) {
         printf("✓ Directory created: %s\n", name);
     } else {
         printf("✗ Failed to create directory\n");
@@ -102,10 +167,13 @@ void cmd_touch(void) {
     if (fgets(name, sizeof(name), stdin) == NULL) return;
     name[strcspn(name, "\n")] = 0;
 
-    int fd = open(name, O_CREAT | O_WRONLY, PERM_644);
+    int32_t fd = open(name, (uint16_t)(O_CREAT | O_WRONLY), PERM_644);
     if (fd >= 0) {
-        close(fd);
-        printf("✓ File created: %s\n", name);
+        if (close(fd) == LFS_OK) {
+            printf("✓ File created: %s\n", name);
+        } else {
+            printf("✗ Failed to close file\n");
+        }
     } else {
         printf("✗ Failed to create file\n");
     }
@@ -127,13 +195,17 @@ void cmd_write(void) {
         strncat(data, line, sizeof(data) - strlen(data) - 1);
     }
 
-    int fd = open(name, O_CREAT | O_WRONLY | O_TRUNC, PERM_644);
+    int32_t fd = open(name, (uint16_t)(O_CREAT | O_WRONLY | O_TRUNC), PERM_644);
     if (fd >= 0) {
-        ssize_t written = write(fd, data, strlen(data));
-        close(fd);
-        printf("✓ Wrote %zd bytes to %s\n", written, name);
+        int32_t written = write(fd, data, (uint32_t)strlen(data));
+        lfs_status_e close_result = close(fd);
+        if (written >= 0 && close_result == LFS_OK) {
+            printf("✓ Wrote %d bytes to %s\n", written, name);
+        } else {
+            printf("✗ Failed to write file\n");
+        }
     } else {
-        printf("✗ Failed to write file\n");
+        printf("✗ Failed to open file\n");
     }
 }
 
@@ -143,22 +215,24 @@ void cmd_read(void) {
     if (fgets(name, sizeof(name), stdin) == NULL) return;
     name[strcspn(name, "\n")] = 0;
 
-    int fd = open(name, O_RDONLY, 0);
+    int32_t fd = open(name, (uint16_t)O_RDONLY, 0);
     if (fd >= 0) {
         char buf[4096];
-        ssize_t nread = read(fd, buf, sizeof(buf) - 1);
-        close(fd);
+        int32_t nread = read(fd, buf, sizeof(buf) - 1);
+        lfs_status_e close_result = close(fd);
 
-        if (nread > 0) {
+        if (nread > 0 && close_result == LFS_OK) {
             buf[nread] = '\0';
             printf("\n--- %s ---\n", name);
             printf("%s", buf);
             printf("--- EOF ---\n");
-        } else {
+        } else if (nread == 0) {
             printf("File is empty\n");
+        } else {
+            printf("✗ Failed to read file\n");
         }
     } else {
-        printf("✗ Failed to read file\n");
+        printf("✗ Failed to open file\n");
     }
 }
 
@@ -168,7 +242,7 @@ void cmd_rm(void) {
     if (fgets(name, sizeof(name), stdin) == NULL) return;
     name[strcspn(name, "\n")] = 0;
 
-    if (rm(name) == 0) {
+    if (rm(name) == LFS_OK) {
         printf("✓ Removed: %s\n", name);
     } else {
         printf("✗ Failed to remove\n");
@@ -186,7 +260,7 @@ void cmd_copy(void) {
     if (fgets(dest, sizeof(dest), stdin) == NULL) return;
     dest[strcspn(dest, "\n")] = 0;
 
-    if (copy(src, dest) == 0) {
+    if (copy(src, dest) == LFS_OK) {
         printf("✓ Copied %s to %s\n", src, dest);
     } else {
         printf("✗ Failed to copy\n");
@@ -204,7 +278,7 @@ void cmd_move(void) {
     if (fgets(dest, sizeof(dest), stdin) == NULL) return;
     dest[strcspn(dest, "\n")] = 0;
 
-    if (move(src, dest) == 0) {
+    if (move(src, dest) == LFS_OK) {
         printf("✓ Moved %s to %s\n", src, dest);
     } else {
         printf("✗ Failed to move\n");
@@ -217,9 +291,10 @@ void cmd_cd(void) {
     if (fgets(path, sizeof(path), stdin) == NULL) return;
     path[strcspn(path, "\n")] = 0;
 
-    if (chdir(path) == 0) {
+    node_t *new_dir = chdir(path);
+    if (new_dir != NULL) {
         char cwd[256];
-        getcwd(cwd, sizeof(cwd));
+        build_path_string(new_dir, cwd, sizeof(cwd));
         printf("✓ Changed to: %s\n", cwd);
     } else {
         printf("✗ Failed to change directory\n");
@@ -228,17 +303,25 @@ void cmd_cd(void) {
 
 void cmd_pwd(void) {
     char cwd[256];
-    if (getcwd(cwd, sizeof(cwd)) != NULL) {
+    node_t *cwd_node = getcwd();
+    if (cwd_node != NULL && build_path_string(cwd_node, cwd, sizeof(cwd)) != NULL) {
         printf("Current directory: %s\n", cwd);
+    } else {
+        printf("✗ Failed to get current directory\n");
     }
 }
 
 void cmd_cd_up(void) {
-    if (fs_cwd->parent != NULL) {
-        fs_cwd = fs_cwd->parent;
-        char cwd[256];
-        getcwd(cwd, sizeof(cwd));
-        printf("✓ Changed to: %s\n", cwd);
+    node_t *current = get_fs_cwd();
+    if (current->parent_p != NULL) {
+        node_t *new_dir = chdir("..");
+        if (new_dir != NULL) {
+            char cwd[256];
+            build_path_string(new_dir, cwd, sizeof(cwd));
+            printf("✓ Changed to: %s\n", cwd);
+        } else {
+            printf("✗ Failed to change directory\n");
+        }
     } else {
         printf("Already at root\n");
     }
@@ -257,7 +340,7 @@ void cmd_chmod(void) {
 
     uint16_t perm = (uint16_t)strtol(perm_str, NULL, 8);
 
-    if (chmod(path, perm) == 0) {
+    if (chmod(path, perm) == LFS_OK) {
         printf("✓ Changed permissions of %s to %03o\n", path, perm);
     } else {
         printf("✗ Failed to change permissions\n");
@@ -281,7 +364,7 @@ void cmd_chown(void) {
     uint8_t uid = (uint8_t)atoi(uid_str);
     uint8_t gid = (uint8_t)atoi(gid_str);
 
-    if (chown(path, uid, gid) == 0) {
+    if (chown(path, uid, gid) == LFS_OK) {
         printf("✓ Changed ownership of %s to UID=%u, GID=%u\n", path, uid, gid);
     } else {
         printf("✗ Failed to change ownership\n");
@@ -295,16 +378,16 @@ void cmd_stat(void) {
     path[strcspn(path, "\n")] = 0;
 
     stat_t st;
-    if (stat(path, &st) == 0) {
-        char name[MAX_NAME_LEN + 1];
+    if (stat(path, &st) == LFS_OK) {
+        char name[9];
         u64_to_name(st.name, name, sizeof(name));
 
         printf("\nFile: %s\n", name);
-        printf("  Type: %s\n", IS_DIR(st.perm) ? "Directory" : "File");
+        printf("  Type: %s\n", is_dir(st.perm) ? "Directory" : "File");
         printf("  Size: %u bytes\n", st.size);
         printf("  UID: %u, GID: %u\n", st.uid, st.gid);
         printf("  Permissions: %c%c%c%c%c%c%c%c%c%c (0%03o)\n",
-               IS_DIR(st.perm) ? 'd' : '-',
+               is_dir(st.perm) ? 'd' : '-',
                (st.perm & PERM_USER_R) ? 'r' : '-',
                (st.perm & PERM_USER_W) ? 'w' : '-',
                (st.perm & PERM_USER_X) ? 'x' : '-',
@@ -335,7 +418,7 @@ void cmd_chusr(void) {
     uint8_t uid = (uint8_t)atoi(uid_str);
     uint8_t gid = (uint8_t)atoi(gid_str);
 
-    if (chusr(uid, gid) == 0) {
+    if (chusr(uid, gid) == LFS_OK) {
         printf("✓ Switched to UID=%u, GID=%u\n", uid, gid);
     } else {
         printf("✗ Failed to switch user\n");
@@ -354,7 +437,7 @@ void cmd_addusr(void) {
     uint8_t uid = (uint8_t)atoi(uid_str);
     uint8_t gid = (uint8_t)atoi(gid_str);
 
-    if (addusr(uid, gid) == 0) {
+    if (addusr(uid, gid) == LFS_OK) {
         printf("✓ Added user UID=%u, GID=%u\n", uid, gid);
     } else {
         printf("✗ Failed to add user\n");
@@ -369,7 +452,7 @@ void cmd_delusr(void) {
 
     uint8_t uid = (uint8_t)atoi(uid_str);
 
-    if (delusr(uid) == 0) {
+    if (delusr(uid) == LFS_OK) {
         printf("✓ Deleted user UID=%u\n", uid);
     } else {
         printf("✗ Failed to delete user\n");
@@ -377,7 +460,7 @@ void cmd_delusr(void) {
 }
 
 void cmd_whoami(void) {
-    printf("Current user: UID=%u, GID=%u\n", fs_current_uid, fs_current_gid);
+    printf("Current user: UID=%u, GID=%u\n", get_fs_current_uid(), get_fs_current_gid());
 }
 
 void cmd_truncate(void) {
@@ -393,7 +476,7 @@ void cmd_truncate(void) {
 
     uint32_t size = (uint32_t)atoi(size_str);
 
-    if (truncate(path, size) == 0) {
+    if (truncate(path, size) == LFS_OK) {
         printf("✓ Truncated %s to %u bytes\n", path, size);
     } else {
         printf("✗ Failed to truncate\n");
@@ -415,7 +498,7 @@ int main(void) {
         return 1;
     }
     printf("✓ Filesystem initialized\n");
-    printf("✓ Current user: UID=%u, GID=%u\n", fs_current_uid, fs_current_gid);
+    printf("✓ Current user: UID=%u, GID=%u\n", get_fs_current_uid(), get_fs_current_gid());
 
     /* Main loop */
     char choice[MAX_INPUT];
@@ -477,29 +560,31 @@ void run_tests(void) {
 
     /* Test 2: Create and write file */
     printf("\n[Test 2] Creating and writing file...\n");
-    int fd = open("/test/file1.txt", O_CREAT | O_WRONLY, PERM_644);
+    int32_t fd = open("/test/file1.txt", (uint16_t)(O_CREAT | O_WRONLY), PERM_644);
     if (fd >= 0) {
         const char *data = "Hello, LFS!\nThis is a test file.\n";
-        write(fd, data, strlen(data));
+        write(fd, data, (uint32_t)strlen(data));
         close(fd);
         printf("✓ File written\n");
     }
 
     /* Test 3: Read file */
     printf("\n[Test 3] Reading file...\n");
-    fd = open("/test/file1.txt", O_RDONLY, 0);
+    fd = open("/test/file1.txt", (uint16_t)O_RDONLY, 0);
     if (fd >= 0) {
         char buf[256];
-        ssize_t nread = read(fd, buf, sizeof(buf) - 1);
-        buf[nread] = '\0';
-        printf("Content: %s", buf);
+        int32_t nread = read(fd, buf, sizeof(buf) - 1);
+        if (nread > 0) {
+            buf[nread] = '\0';
+            printf("Content: %s", buf);
+        }
         close(fd);
         printf("✓ File read\n");
     }
 
     /* Test 4: Copy file */
     printf("\n[Test 4] Copying file...\n");
-    if (copy("/test/file1.txt", "/test/file2.txt") == 0) {
+    if (copy("/test/file1.txt", "/test/file2.txt") == LFS_OK) {
         printf("✓ File copied\n");
     }
 
@@ -512,23 +597,24 @@ void run_tests(void) {
 
     /* Test 6: Large file (multiple blocks) */
     printf("\n[Test 6] Testing large file...\n");
-    fd = open("/test/large.dat", O_CREAT | O_WRONLY, PERM_644);
+    fd = open("/test/large.dat", (uint16_t)(O_CREAT | O_WRONLY), PERM_644);
     if (fd >= 0) {
         char data[1000];
-        for (int i = 0; i < 1000; i++) {
-            data[i] = 'A' + (i % 26);
+        for (uint32_t i = 0; i < 1000; i++) {
+            data[i] = (char)('A' + (char)(i % (uint32_t)26));
         }
         write(fd, data, 1000);
         close(fd);
 
-        fd = open("/test/large.dat", O_RDONLY, 0);
+        fd = open("/test/large.dat", (uint16_t)O_RDONLY, 0);
         char buf[1000];
         read(fd, buf, 1000);
         close(fd);
 
         bool ok = true;
-        for (int i = 0; i < 1000; i++) {
-            if (buf[i] != 'A' + (i % 26)) {
+        for (uint32_t i = 0; i < 1000; i++) {
+            char expected = (char)('A' + (char)(i % (uint32_t)26));
+            if (buf[i] != expected) {
                 ok = false;
                 break;
             }

@@ -7,42 +7,44 @@
 #define LFS_API_H
 
 #include "fs_node.h"
-#include <stddef.h>
-#include <sys/types.h>
 
 /* ========== File Descriptor Management ========== */
 
-#define MAX_OPEN_FILES 32
-
 /* File descriptor structure */
 typedef struct {
-    node_t *node;         /* Pointer to the open file/directory node */
+    node_t *node_p;       /* Pointer to the open file/directory node */
     uint32_t offset;      /* Current file position */
-    int flags;            /* Open flags */
-    bool in_use;          /* Whether this FD is active */
+    uint16_t flags;       /* Open flags */
+    uint16_t in_use;      /* Whether this FD is active */
 } file_descriptor_t;
 
 /* Open flags */
-#define O_RDONLY    0x01
-#define O_WRONLY    0x02
-#define O_RDWR      0x03
-#define O_CREAT     0x04
-#define O_TRUNC     0x08
-#define O_APPEND    0x10
+#define O_RDONLY    (uint16_t)(0x01)
+#define O_WRONLY    (uint16_t)(0x02)
+#define O_RDWR      (uint16_t)(0x03)
+#define O_CREAT     (uint16_t)(0x04)
+#define O_TRUNC     (uint16_t)(0x08)
+#define O_APPEND    (uint16_t)(0x10)
 
 /* Seek whence */
-#define SEEK_SET    0
-#define SEEK_CUR    1
-#define SEEK_END    2
+typedef enum {
+    LFS_SEEK_SET = 0,
+    LFS_SEEK_CUR = 1,
+    LFS_SEEK_END = 2
+} seek_whence_e;
+
+/* ========== ioctl Request Codes ========== */
+typedef enum {
+    IOCTL_ENABLE_LOCK = 1,
+    IOCTL_DISABLE_LOCK = 2
+} ioctl_request_e;
 
 /* ========== User Management Structure ========== */
-
-#define MAX_USERS 256
 
 typedef struct {
     uint8_t uid;
     uint8_t gid;
-    bool in_use;
+    uint16_t in_use;
 } user_entry_t;
 
 /* ========== stat structure ========== */
@@ -63,165 +65,163 @@ typedef struct {
 /**
  * Initialize the file system
  * Loads from persistent memory (linker section .file_system_base)
- * @return 0 on success, -1 on failure
+ * @return LFS_OK on success, error code on failure
  */
-int init_fs(void);
+lfs_status_e init_fs(void);
 
 /* ========== File Operations ========== */
 
 /**
  * Open a file or directory
- * @param path Path to file/directory (relative to cwd or absolute)
+ * @param path_p Path to file/directory (relative to cwd or absolute)
  * @param flags Open flags (O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, O_TRUNC, O_APPEND)
  * @param perm Permissions if creating new file (only with O_CREAT)
  * @return File descriptor on success, -1 on failure
  */
-int open(const char *path, int flags, uint16_t perm);
+int32_t open(const char *path_p, uint16_t flags, uint16_t perm);
 
 /**
  * Close a file or directory
  * @param fd File descriptor
- * @return 0 on success, -1 on failure
+ * @return LFS_OK on success, error code on failure
  */
-int close(int fd);
+lfs_status_e close(int32_t fd);
 
 /**
  * Read data from a file
  * @param fd File descriptor
- * @param buf Buffer to read into
+ * @param buf_p Buffer to read into
  * @param count Number of bytes to read
- * @return Number of bytes read, -1 on failure
+ * @return Number of bytes read, negative error code on failure
  */
-ssize_t read(int fd, void *buf, size_t count);
+int32_t read(int32_t fd, void *buf_p, uint32_t count);
 
 /**
  * Write data to a file
  * @param fd File descriptor
- * @param buf Buffer to write from
+ * @param buf_p Buffer to write from
  * @param count Number of bytes to write
- * @return Number of bytes written, -1 on failure
+ * @return Number of bytes written, negative error code on failure
  */
-ssize_t write(int fd, const void *buf, size_t count);
+int32_t write(int32_t fd, const void *buf_p, uint32_t count);
 
 /**
  * Move file position
  * @param fd File descriptor
  * @param offset Offset to seek to
  * @param whence SEEK_SET, SEEK_CUR, or SEEK_END
- * @return New file position, -1 on failure
+ * @return New file position, negative error code on failure
  */
-off_t seek(int fd, off_t offset, int whence);
+int32_t seek(int32_t fd, int32_t offset, seek_whence_e whence);
 
 /**
  * Reset file pointer to beginning
  * @param fd File descriptor
- * @return 0 on success, -1 on failure
+ * @return LFS_OK on success, error code on failure
  */
-int lfs_rewind(int fd);
+lfs_status_e lfs_rewind(int32_t fd);
 
 /**
- * I/O control (hook for future use)
+ * I/O control
  * @param fd File descriptor
- * @param request Request code
- * @param arg Argument
- * @return Implementation-defined
+ * @param request Request code (IOCTL_ENABLE_LOCK, IOCTL_DISABLE_LOCK)
+ * @param arg_p Argument
+ * @return LFS_OK on success, error code on failure
  */
-int ioctl(int fd, unsigned long request, void *arg);
+lfs_status_e ioctl(int32_t fd, uint32_t request, void *arg_p);
 
 /* ========== Directory Operations ========== */
 
 /**
  * Create a directory
- * @param path Directory path (relative to cwd or absolute)
+ * @param path_p Directory path (relative to cwd or absolute)
  * @param perm Permissions for new directory
- * @return 0 on success, -1 on failure
+ * @return LFS_OK on success, error code on failure
  */
-int mkdir(const char *path, uint16_t perm);
+lfs_status_e mkdir(const char *path_p, uint16_t perm);
 
 /**
  * Change current working directory
- * @param path Directory path
- * @return 0 on success, -1 on failure
+ * @param path_p Directory path
+ * @return Pointer to new cwd node on success, NULL on failure
  */
-int chdir(const char *path);
+node_t *chdir(const char *path_p);
 
 /**
  * Get current working directory
- * @param buf Buffer to store path
- * @param size Buffer size
- * @return buf on success, NULL on failure
+ * @return Pointer to current working directory node
  */
-char *getcwd(char *buf, size_t size);
+node_t *getcwd(void);
 
 /* ========== File/Directory Manipulation ========== */
 
 /**
  * Copy file or directory (recursive for directories)
- * @param src Source path
- * @param dest Destination path
- * @return 0 on success, -1 on failure
+ * @param src_p Source path
+ * @param dest_p Destination path
+ * @return LFS_OK on success, error code on failure
  */
-int copy(const char *src, const char *dest);
+lfs_status_e copy(const char *src_p, const char *dest_p);
 
 /**
  * Move/rename file or directory
- * @param src Source path
- * @param dest Destination path
- * @return 0 on success, -1 on failure
+ * @param src_p Source path
+ * @param dest_p Destination path
+ * @return LFS_OK on success, error code on failure
  */
-int move(const char *src, const char *dest);
+lfs_status_e move(const char *src_p, const char *dest_p);
 
 /**
  * Remove file or directory (recursive for directories)
- * @param path Path to remove
- * @return 0 on success, -1 on failure
+ * @param path_p Path to remove
+ * @return LFS_OK on success, error code on failure
  */
-int rm(const char *path);
+lfs_status_e rm(const char *path_p);
 
 /**
  * Rename file or directory
- * @param oldpath Old path
- * @param newpath New path
- * @return 0 on success, -1 on failure
+ * @param oldpath_p Old path
+ * @param newpath_p New path
+ * @return LFS_OK on success, error code on failure
  */
-int rename(const char *oldpath, const char *newpath);
+lfs_status_e lfs_rename(const char *oldpath_p, const char *newpath_p);
 
 /* ========== Metadata Operations ========== */
 
 /**
  * Get file/directory metadata
- * @param path Path to file/directory
- * @param statbuf Buffer to store metadata
- * @return 0 on success, -1 on failure
+ * @param path_p Path to file/directory
+ * @param statbuf_p Buffer to store metadata
+ * @return LFS_OK on success, error code on failure
  */
-int stat(const char *path, stat_t *statbuf);
+lfs_status_e stat(const char *path_p, stat_t *statbuf_p);
 
 /**
  * Truncate file to specified size
- * @param path Path to file
+ * @param path_p Path to file
  * @param length New file size
- * @return 0 on success, -1 on failure
+ * @return LFS_OK on success, error code on failure
  */
-int truncate(const char *path, uint32_t length);
+lfs_status_e truncate(const char *path_p, uint32_t length);
 
 /* ========== Permission/Ownership Operations ========== */
 
 /**
  * Change file/directory permissions
- * @param path Path to file/directory
+ * @param path_p Path to file/directory
  * @param perm New permissions
- * @return 0 on success, -1 on failure
+ * @return LFS_OK on success, error code on failure
  */
-int chmod(const char *path, uint16_t perm);
+lfs_status_e chmod(const char *path_p, uint16_t perm);
 
 /**
  * Change file/directory ownership
- * @param path Path to file/directory
+ * @param path_p Path to file/directory
  * @param uid New owner UID
  * @param gid New owner GID
- * @return 0 on success, -1 on failure
+ * @return LFS_OK on success, error code on failure
  */
-int chown(const char *path, uint8_t uid, uint8_t gid);
+lfs_status_e chown(const char *path_p, uint8_t uid, uint8_t gid);
 
 /* ========== User Management ========== */
 
@@ -229,41 +229,23 @@ int chown(const char *path, uint8_t uid, uint8_t gid);
  * Switch active user
  * @param uid User ID
  * @param gid Group ID
- * @return 0 on success, -1 on failure
+ * @return LFS_OK on success, error code on failure
  */
-int chusr(uint8_t uid, uint8_t gid);
+lfs_status_e chusr(uint8_t uid, uint8_t gid);
 
 /**
  * Add a user to the system
  * @param uid User ID
  * @param gid Group ID
- * @return 0 on success, -1 on failure
+ * @return LFS_OK on success, error code on failure
  */
-int addusr(uint8_t uid, uint8_t gid);
+lfs_status_e addusr(uint8_t uid, uint8_t gid);
 
 /**
  * Delete a user from the system
  * @param uid User ID
- * @return 0 on success, -1 on failure
+ * @return LFS_OK on success, error code on failure
  */
-int delusr(uint8_t uid);
-
-/* ========== Helper Functions ========== */
-
-/**
- * Resolve path to node
- * @param path Path string (absolute or relative)
- * @return Pointer to node, NULL if not found
- */
-node_t *resolve_path(const char *path);
-
-/**
- * Split path into parent and child name
- * @param path Full path
- * @param parent_path Buffer for parent path
- * @param child_name Buffer for child name
- * @return 0 on success, -1 on failure
- */
-int split_path(const char *path, char *parent_path, char *child_name);
+lfs_status_e delusr(uint8_t uid);
 
 #endif /* LFS_API_H */
